@@ -17,7 +17,6 @@
   - 쓰러짐: 얼굴 2초 사라짐 / 고개 기울기 30° 초과 / 프레임 간 얼굴이 아래로 0.25 이상 하락
 - `services/impact_service` — userAccelerometer 크기 15 m/s²(≈1.5G) 이상 = 충격, 3초 쿨다운
 - `services/rest_area_service` — `assets/data/rest_areas.csv`(졸음쉼터 253곳) 최근접 검색, 119용 위치 문장 생성
-- `services/speed_service` — GPS 속도(EMA 평활, 노이즈 바닥 2km/h, 히스테리시스 2km/h)
 - `services/storage` — 설정/기록(최근 100건)
 - `utils/face_image_converter` — CameraImage → ML Kit InputImage (Android NV21 / iOS BGRA)
 
@@ -26,7 +25,8 @@
 경고음 반복+진동+잠 깨우는 TTS 안내, 졸음쉼터 안내(경보 해제 후 3분간 바, 카카오맵 연동),
 쓰러짐 3초 → 승객용 긴급 화면+119 버튼+현재 위치, 충격+졸음/쓰러짐 → 10초 카운트다운 후 119 통화화면
 (자동 발신 안 함, 오신고 방지), 감지 기록, 설정(민감도 슬라이더/소리/선글라스 모드/개발자 옵션),
-실험: 민감도 자동 보정, GPS 정차 시 감지 끄기.
+정차 모드(감지 화면 왼쪽 위 토글 버튼, 기사가 직접 누름 — 졸음 경고만 끄고 쓰러짐은 유지, 저장 안 함).
+실험: 민감도 자동 보정. (GPS 기반 정차 감지는 제거됨 — speed_service 삭제)
 
 ## 현재 상황
 - iPhone 테스트에서 **Samsung Galaxy(Android)** 테스트로 전환 중. PC는 Windows (`C:\Users\Coding\Desktop\06-codefair-project`), 터미널은 Warp + Claude CLI.
@@ -48,7 +48,7 @@
      README는 "졸음 경고만 끈다"이므로 `drowsy`만 무시하고 `collapsed`는 유지해야 함.
    - `test/widget_test.dart`는 기본 템플릿(`MyApp`, 카운터)이라 컴파일 실패. 삭제하거나 SleeplessApp 스모크 테스트로 교체.
 4. 갤럭시 실행(`flutter run`): 카메라 권한, 얼굴 인식, 경고음, TTS(한국어), 위치 권한, 가속도 확인.
-5. 검증: 졸음/쓰러짐 판정, 민감도 보정, GPS 정차 기능(실외 이동), 충격 기준값 실차 측정(현재 15 m/s²는 미측정 추정값).
+5. 검증: 졸음/쓰러짐 판정, 민감도 보정, 정차 버튼, 충격 기준값 실차 측정(현재 15 m/s²는 미측정 추정값).
 6. 문서: README(Teachable Machine/Python 서술, 빈 체크리스트, "experimental-feature 브랜치" 언급이 사실과 다름) 및
    발표 자료를 실제 구현(ML Kit + EAR)에 맞게 수정. `assets/sounds/README.md`는 alert.mp3라 했으나 실제는 alert.wav/danger.wav.
 
@@ -65,4 +65,4 @@
 ## 작업 규칙
 - 코드 주석·UI 문구는 기존처럼 한국어. 기존 스타일(상세한 한국어 주석) 유지.
 - 119 자동 발신 금지(오신고 과태료 위험). 사람이 마지막 버튼을 누르는 흐름 유지.
-- GPS 불확실 시 "움직임"으로 간주해 감지를 켜 두는 안전 우선 원칙 유지.
+- 정차 모드는 기사가 직접 켠 경우에만 졸음 경고를 끈다. 앱 시작 시 항상 "운행 중"(감지 ON)으로 시작하는 안전 우선 원칙 유지.

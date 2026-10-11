@@ -15,7 +15,6 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../services/drowsy_detector.dart';
 import '../services/impact_service.dart';
 import '../services/rest_area_service.dart';
-import '../services/speed_service.dart';
 import '../services/storage.dart';
 import '../utils/face_image_converter.dart';
 
@@ -126,10 +125,11 @@ class _DetectionScreenState extends State<DetectionScreen> {
   ];
   int _tipIndex = 0;
 
-  // ── 실험 기능: GPS 정지 게이팅 ───────────────────────────────
-  // 켜져 있고 버스가 멈춰 있으면(정류장·신호) 졸음 경고를 울리지 않는다.
-  bool _gpsGating = false;
-  SpeedService? _speedService;
+  // ── 정차 모드 (기사가 직접 누르는 버튼) ──────────────────────
+  // 켜면 버스가 멈춰 있다고 보고(정류장·신호 대기) 졸음 경고만 울리지 않는다.
+  // 쓰러짐은 정차 중에도 위험하므로 계속 감지한다.
+  // 안전을 위해 저장하지 않는다 — 감지 화면에 들어올 때마다 '운행 중'으로 시작.
+  bool _stopped = false;
 
   // ── 기사 얼굴 선택 (뒤 승객 구분) ────────────────────────────
   // 화면 면적의 이 비율 미만으로 작은 얼굴은 '멀리 있는 승객'으로 보고
@@ -207,38 +207,24 @@ class _DetectionScreenState extends State<DetectionScreen> {
       await _restAreas.load();
     } catch (_) {/* 목록 없으면 위치 없이 휴식만 권한다 */}
 
-    // 1) 저장된 설정 불러오기 (민감도/소리/GPS)
+    // 1) 저장된 설정 불러오기 (민감도/소리)
     final threshold = await Storage.loadThreshold();
     _soundOn = await Storage.loadSoundOn();
     _devMode = await Storage.loadDevMode();
-    _gpsGating = await Storage.loadGpsGating();
     final sgMode = await Storage.loadSunglassesMode();
 
     // 파이썬 18_state_machine.py 의 임계값을 그대로 사용.
     // 단 EAR_THRESHOLD 만 사용자 설정값(슬라이더)을 반영한다.
     _detector = DrowsyDetector(earThreshold: threshold, sunglassesMode: sgMode);
 
-    // 1-1) 실험 기능: GPS 정지 게이팅이 켜져 있으면 속도 모니터 시작
-    if (_gpsGating) {
-      final stationarySpeed = await Storage.loadStationarySpeed();
-      _speedService = SpeedService(
-        stationarySpeedKmh: stationarySpeed,
-        onUpdate: () {
-          // 정지→출발 등 속도 상태가 바뀔 때 화면(속도 배지)을 갱신
-          if (mounted) setState(() {});
-        },
-      );
-      await _speedService!.start();
-    } else {
-      // GPS 정지 게이팅을 안 써도 졸음쉼터 자막에는 위치가 필요하므로
-      // 감지 시작 전에 위치 권한을 미리 받아 둔다.
-      // (졸음 경고 도중에 권한 창이 뜨면 안 되기 때문)
-      try {
-        if (await Geolocator.checkPermission() == LocationPermission.denied) {
-          await Geolocator.requestPermission();
-        }
-      } catch (_) {/* 권한 없으면 위치 없이 안내 */}
-    }
+    // 1-1) 졸음쉼터 안내·119 위치 문장에 위치가 필요하므로
+    // 감지 시작 전에 위치 권한을 미리 받아 둔다.
+    // (졸음 경고 도중에 권한 창이 뜨면 안 되기 때문)
+    try {
+      if (await Geolocator.checkPermission() == LocationPermission.denied) {
+        await Geolocator.requestPermission();
+      }
+    } catch (_) {/* 권한 없으면 위치 없이 안내 */}
 
     // 1-2) 충격(급가속·급감속) 감지 시작
     _impact = ImpactService(onImpact: _onImpact);
@@ -336,15 +322,12 @@ class _DetectionScreenState extends State<DetectionScreen> {
       // 알고리즘 본체에 위임 → 새 상태 반환
       var newState = _detector.update(face);
 
-      // 실험 기능: GPS 정지 게이팅 ────────────────────────────────
-      // 버스가 멈춰 있으면(정류장·신호 대기) '졸음' 판정만 무시하고
-      // '정상'으로 둔다. 정차 중 잠깐 눈을 감아도 경고가 울리지 않게 하기 위함.
-      // 쓰러짐(COLLAPSED)은 정차 중에도 위험하므로 그대로 유지한다.
-      // (출발하면 자동으로 졸음 감지도 다시 켜진다)
-      final stationary = _gpsGating &&
-          _speedService != null &&
-          !_speedService!.isMoving;
-      if (stationary && newState == DriverState.drowsy) {
+      // 정차 모드 ──────────────────────────────────────────────────
+      // 기사가 '정차 중' 버튼을 눌러 두었으면(정류장·신호 대기) '졸음' 판정만
+      // 무시하고 '정상'으로 둔다. 정차 중 잠깐 눈을 감아도 경고가 울리지 않게
+      // 하기 위함. 쓰러짐(COLLAPSED)은 정차 중에도 위험하므로 그대로 유지한다.
+      // (버튼을 다시 눌러 '운행 중'으로 바꾸면 졸음 감지도 다시 켜진다)
+      if (_stopped && newState == DriverState.drowsy) {
         newState = DriverState.normal;
       }
 
@@ -695,7 +678,6 @@ class _DetectionScreenState extends State<DetectionScreen> {
     _emergencyTimer?.cancel();
     _routeBarTimer?.cancel();
     _impact?.stop();
-    _speedService?.stop();
     // 감지 화면을 벗어나면 화면 꺼짐 방지 해제 (배터리 절약)
     WakelockPlus.disable();
     super.dispose();
@@ -719,36 +701,29 @@ class _DetectionScreenState extends State<DetectionScreen> {
     }
   }
 
-  // 실험 기능: GPS 속도/정지 상태 배지
-  //   GPS 못 씀 → 회색 "GPS 없음" (감지는 평소대로 동작)
-  //   정지 중   → 주황 "정지 중 · 감지 일시정지"
-  //   운행 중   → 파랑 "주행 12km/h"
-  Widget _buildGpsBadge() {
-    final svc = _speedService;
-    late final Color color;
-    late final String text;
-    if (svc == null || !svc.available) {
-      color = Colors.grey;
-      text = '📡 GPS 없음';
-    } else if (!svc.isMoving) {
-      color = Colors.orange;
-      text = '⏸ 정지 중 · 감지 일시정지';
-    } else {
-      color = Colors.blue;
-      text = '🚌 주행 ${svc.speedKmh.toStringAsFixed(0)}km/h';
-    }
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.85),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Text(
-        text,
-        style: const TextStyle(
-          color: Colors.white,
-          fontSize: 13,
-          fontWeight: FontWeight.bold,
+  // 정차 모드 토글 버튼 — 기사가 직접 누른다.
+  //   운행 중 → 파랑 "🚌 운행 중 · 눌러서 정차"      (졸음·쓰러짐 모두 감지)
+  //   정차 중 → 주황 "⏸ 정차 중 · 눌러서 운행 시작"  (졸음 경고만 끔, 쓰러짐은 감지)
+  Widget _buildStopToggle() {
+    final color = _stopped ? Colors.orange : Colors.blue;
+    final text =
+        _stopped ? '⏸ 정차 중 · 눌러서 운행 시작' : '🚌 운행 중 · 눌러서 정차';
+    return Material(
+      color: color.withValues(alpha: 0.9),
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => setState(() => _stopped = !_stopped),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 14,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
         ),
       ),
     );
@@ -1034,13 +1009,12 @@ class _DetectionScreenState extends State<DetectionScreen> {
             ),
           ),
 
-          // ── 실험 기능: GPS 속도/정지 배지 ───────────────────────
-          if (_gpsGating)
-            Positioned(
-              left: 16,
-              top: 56,
-              child: _buildGpsBadge(),
-            ),
+          // ── 정차 모드 토글 (기사가 직접 누름) ───────────────────
+          Positioned(
+            left: 16,
+            top: 56,
+            child: _buildStopToggle(),
+          ),
 
           // ── 긴급 화면 (하나로 통합) ─────────────────────────────
           //   쓰러짐 3초 / 사고 의심 / 신고 카운트다운을 한 화면에서 처리한다.
