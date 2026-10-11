@@ -9,7 +9,7 @@
   GPS `geolocator`, 가속도 `sensors_plus`, 화면유지 `wakelock_plus`, 전화/지도 `url_launcher`.
 - SDK: Dart ^3.10.1 (Flutter 3.38 이상). Android: Java 17, Gradle 8.14, AGP 8.11.1, Kotlin 2.2.20.
 
-## 구조 (lib/, 약 3,200줄)
+## 구조 (lib/)
 - `main.dart` — SleeplessApp → HomeScreen
 - `screens/home_screen` 메뉴 / `detection_screen`(1127줄, 핵심) / `history_screen` / `settings_screen` / `calibration_screen`(EAR 자동 보정)
 - `services/drowsy_detector` — 상태머신 NORMAL / DROWSY / COLLAPSED
@@ -31,38 +31,60 @@
 정차 중 GPS 로 주행 재개가 확인되면 자동 해제(GPS 기반 '정차 진입'은 없음). 앱 백그라운드 복귀 시 카메라 재시작.
 실험: 민감도 자동 보정.
 
-## 현재 상황
-- iPhone 테스트에서 **Samsung Galaxy(Android)** 테스트로 전환 중. PC는 Windows (`C:\Users\Coding\Desktop\06-codefair-project`), 터미널은 Warp + Claude CLI.
-- **git 저장소가 아님** (.git 없음). 첫 작업으로 `git init` + 커밋 권장.
-- 아직 한 번도 빌드/실행을 확인하지 못함 (이전 세션 환경에 Flutter 없었음). 아래 내용은 코드 읽기 기반 판단.
+## 현재 상황 (2026-10-11 기준)
+- **빌드·설치·실행은 확인됨**: Galaxy A17(SM-A175N, Android 16, adb 시리얼 `RFKYA00XNEH`)에 디버그 APK 설치·실행, 시작 직후 크래시/에러 로그 없음.
+  단, **감지 화면 안의 동작은 사람이 직접 써 보며 확인하지 못했다** (카메라·판정·경보·정차 버튼·GPS 해제·백그라운드 복귀·요약 화면 모두 미검증).
+- 자동 검증: `flutter analyze` 이슈 0건, `flutter test` 23개 통과 (판정 로직·집계·쉼터 검색·요약 화면).
+- git: 로컬 저장소만 사용(remote 없음, origin 접근 권한 없음 → push 하지 않음). 이 PC에 git `user.name`/`user.email` 미설정이라
+  커밋 때마다 `-c user.name="Coding" -c user.email="mangchya069@gmail.com"` 으로 지정했다. 작업 트리는 커밋 완료 상태.
+- 개발 환경(PC, Windows 11): Flutter 3.47.7 → `C:\src\flutter` (PATH 등록, 새 터미널부터 적용), Android SDK `%LOCALAPPDATA%\Android\Sdk`
+  (cmdline-tools, platform-tools, NDK 28.2.13676358 설치됨), **JDK 17**(Temurin) 설치 후 `flutter config --jdk-dir` 로 지정.
+  시스템/Android Studio 기본 JDK 는 25 라서 Gradle 8.14 와 호환되지 않으니 바꾸지 말 것.
+- 실행: `flutter run`(핫리로드) 또는 `flutter build apk --debug` → `adb -s RFKYA00XNEH install -r build\app\outputs\flutter-apk\app-debug.apk`.
+  adb 가 기기를 `unauthorized` 로 보이면 폰에서 USB 디버깅 허용 팝업을 눌러야 한다.
 
-## 해야 할 일 (우선순위 순)
-1. `git init` + 첫 커밋.
-2. 개발 환경: Android Studio + SDK Platform/Build-Tools/Command-line Tools, Samsung USB Driver,
-   Windows 개발자 모드, `flutter doctor --android-licenses`, `flutter doctor`. NDK는 첫 빌드 때 자동 설치(오래 걸림).
-   갤럭시: USB 디버깅 ON, 자동 차단(Auto Blocker) OFF, 컴퓨터 허용. `flutter devices` 확인.
-3. 코드 수정 (갤럭시 첫 실행 전):
-   - **TTS iOS 전용 호출 보호**: `detection_screen.dart` `_initialize()`의 `setSharedInstance(true)`,
-     `setIosAudioCategory(...)`를 `Platform.isIOS`로 감싸거나 try/catch. 예외 시 카메라 초기화가 중단되어
-     "카메라 준비 중..."에서 멈출 수 있음 (미검증 추정, 수정 비용 낮음).
-   - **세로 고정**: 회전 보정이 sensorOrientation만 사용(세로 가정). `AndroidManifest.xml` activity에
-     `android:screenOrientation="portrait"` 또는 `SystemChrome.setPreferredOrientations`. 가로 거치가 필요하면 보정 코드 별도 구현.
-   - **GPS 정차 시 쓰러짐 감지가 꺼지는 버그**: `_onCameraFrame`에서 정차 중이면 상태를 무조건 normal로 만듦.
-     README는 "졸음 경고만 끈다"이므로 `drowsy`만 무시하고 `collapsed`는 유지해야 함.
-   - `test/widget_test.dart`는 기본 템플릿(`MyApp`, 카운터)이라 컴파일 실패. 삭제하거나 SleeplessApp 스모크 테스트로 교체.
-4. 갤럭시 실행(`flutter run`): 카메라 권한, 얼굴 인식, 경고음, TTS(한국어), 위치 권한, 가속도 확인.
-5. 검증: 졸음/쓰러짐 판정, 민감도 보정, 정차 버튼, 충격 기준값 실차 측정(현재 15 m/s²는 미측정 추정값).
-6. 문서: README(Teachable Machine/Python 서술, 빈 체크리스트, "experimental-feature 브랜치" 언급이 사실과 다름) 및
-   발표 자료를 실제 구현(ML Kit + EAR)에 맞게 수정. `assets/sounds/README.md`는 alert.mp3라 했으나 실제는 alert.wav/danger.wav.
+## 완료된 작업
+- 환경 구축(Flutter/SDK/JDK17/NDK), 로컬 git, 갤럭시 연결·설치.
+- 갤럭시 첫 실행 전 수정: TTS iOS 전용 호출 보호, Android 세로 고정, `test/widget_test.dart` 교체.
+- 정차 모드: GPS 기반 정차 *진입* 제거 → 기사가 누르는 토글 버튼. 정차 중 졸음 판정·눈 감김 타이머 정지(쓰러짐 유지),
+  하단 라벨 "정차 중" 표시, 정차 중 GPS 로 주행(15km/h 이상 연속 3회) 확인되면 자동 해제.
+- 감지 화면 상단 UI 겹침·RIGHT OVERFLOWED 수정, 디버그 정보창을 개발자 옵션 스위치로 분리(기본 꺼짐).
+- 앱 백그라운드 → 복귀 시 카메라 재시작(지도·119 통화·화면 잠금 대응).
+- 운행 요약: 감지 화면 뒤로 가기 → 졸음/쓰러짐 시간·충격·승객 알림·정차 시간·사건 목록 (홈 버튼은 SafeArea 하단 고정).
+- 정리: 기록 필드 `ear` 통합, 불필요한 `RECORD_AUDIO` 제거, 린트 정리, README·`assets/sounds/README.md` 실제 구현에 맞게 수정,
+  `DrowsyDetector` 단위 테스트(시계 주입).
 
+## 남은 작업 (우선순위 순)
+1. **실기기 동작 검증** — 폰을 거치하고 직접 확인:
+   - 카메라 권한 → 얼굴 인식 → EAR 값(디버그 정보창 켜고) → 눈 감기 3초 졸음 / 고개 기울이기·얼굴 가리기 쓰러짐
+   - 경고음(알람 볼륨)·진동·TTS 한국어, 졸음쉼터 안내 바(경보 해제 후 3분)·카카오맵 이동
+   - 쓰러짐 3초 → 승객 긴급 화면·119 버튼·위치 문장, 충격 테스트 버튼 → 10초 카운트다운 → 119 통화 화면
+   - 정차 버튼: 정차 중 눈 감아도 경보 없음 / 쓰러짐은 감지 / 라벨·버튼 문구 / 개발자 옵션 켠 상태에서 줄무늬 없음
+   - **정차 GPS 자동 해제**: 실외에서 걷기(해제 안 돼야 함)·차량 이동(15km/h↑ 해제), 위치 권한 거부·실내(GPS 없음) 문구
+   - **백그라운드 복귀**: 카카오맵·홈 버튼·화면 잠금 후 돌아와 카메라·감지가 살아나는지, 경고음이 계속 울리지 않는지
+   - **운행 요약**: 졸음 후 뒤로 가기 → 요약 값, "홈으로" 버튼이 내비게이션 바에 가려지지 않는지(3버튼/제스처 모두)
+   - 설정: 민감도 슬라이더, 자동 보정, 선글라스 모드, 개발자 옵션 두 스위치
+2. **실차/현장 검증**: 충격 기준값 15 m/s² (현재 미측정 추정값), 거치 위치·거리에 따른 기사 얼굴 크기 기준 4%,
+   얼굴 사라짐 2초 → 쓰러짐 오탐(모자·마스크·역광·손으로 얼굴 가림), 장시간 동작(충전 + 배터리 최적화 제외).
+3. **제출 준비**
+   - ⚠ **접수 마감이 2026-05-25 로 적혀 있는데 오늘(2026-10-11)은 이미 지났다.** 마감일/제출 형태를 사용자에게 확인할 것.
+   - 발표 자료: 프로젝트 폴더에 ppt0906 (1) (2).pptx 가 있다(git 미추적, 내용은 아직 검토하지 않음).
+     실제 구현(ML Kit + EAR, 정차 모드, 운행 요약 등)과 다른 서술(Teachable Machine·Python 등)이 없는지 확인하고 수정한다.
+   - 정식 제출·배포를 한다면: `android/app/build.gradle.kts` 의 `applicationId`(`com.example.codefair_project`)와
+     release 서명(현재 debug 키) 설정 — 키스토어·앱 ID 는 사용자가 정해야 함. 시연용 APK 만 쓰면 불필요.
+4. **개선 후보 (사용자 결정 필요)**
+   - 앱이 백그라운드에 있는 동안은 감지가 멈춘다 → 포그라운드 서비스 미구현.
+   - 운행 요약을 저장해 기록 화면에서 다시 보게 할지(현재는 화면에서만 보여 주고 저장 안 함).
+   - '졸음 시간'을 경보가 울린 시간으로 셈(판정 전 눈 감은 3초 제외). 3초 포함을 원하면 `session_summary.dart` 수정.
+   - 정차 모드에 시간 제한(자동 복귀 타이머)을 추가할지 — 지금은 GPS 해제와 수동 해제만 있다.
+5. **테스트 보강**: `MovementWatcher`(GPS 모킹), 라이프사이클 복귀, 정차 버튼 UI 는 자동 테스트가 없다.
 ## 갤럭시 테스트 주의사항
 - 경고음은 `AndroidUsageType.alarm` → **알람 볼륨**을 따름. TTS는 미디어 볼륨. 둘 다 확인.
 - 삼성 TTS 한국어 데이터가 없으면 설정에서 설치. 절전/배터리 최적화가 장시간 감지를 멈출 수 있음 → 충전 + 최적화 제외.
 - 119는 `tel:119`로 통화 화면까지만 열림(Android도 자동 발신 불가).
 - iOS 설정(Info.plist 등)은 건드릴 필요 없음.
 
-## 알려진 사소한 문제
-- `detection_screen.dart` 충격 테스트 버튼 주석은 "10초"인데 실제 `_impactWindow`는 5초.
+## 참고
 - 기록 필드는 `ear` 하나로 정리됨 (예전 기록의 `left` 키는 읽을 때 호환).
 
 ## 작업 규칙
