@@ -16,6 +16,7 @@
   - 졸음: 눈 감김 3초. 눈 감김 = (EAR < 임계값) OR (눈 뜸 확률 < 0.4)
   - 쓰러짐: 얼굴 2초 사라짐 / 고개 기울기 30° 초과 / 프레임 간 얼굴이 아래로 0.25 이상 하락
 - `services/movement_watcher` — 정차 모드 중에만 GPS 감시. 15km/h 이상 연속 3회(정확도 50m 초과 값 무시, speedAccuracy 차감) → 정차 모드 자동 해제
+- `services/session_summary` — 감지 한 번 동안의 졸음/쓰러짐 시간·충격·승객 알림·정차 시간 집계(순수 로직, 테스트 있음). 감지 화면 뒤로 가기 → `screens/session_summary_screen` 요약 표시(저장 안 함)
 - `services/impact_service` — userAccelerometer 크기 15 m/s²(≈1.5G) 이상 = 충격, 3초 쿨다운
 - `services/rest_area_service` — `assets/data/rest_areas.csv`(졸음쉼터 253곳) 최근접 검색, 119용 위치 문장 생성
 - `services/storage` — 설정/기록(최근 100건)

@@ -16,8 +16,10 @@ import '../services/drowsy_detector.dart';
 import '../services/impact_service.dart';
 import '../services/movement_watcher.dart';
 import '../services/rest_area_service.dart';
+import '../services/session_summary.dart';
 import '../services/storage.dart';
 import '../utils/face_image_converter.dart';
+import 'session_summary_screen.dart';
 
 // 카메라로 운전자 얼굴을 실시간 분석해서
 //   NORMAL (정상) / DROWSY (졸음) / COLLAPSED (쓰러짐)
@@ -136,6 +138,10 @@ class _DetectionScreenState extends State<DetectionScreen>
   bool _stopped = false;
   // 정차 모드 동안만 GPS 로 '다시 달리는지' 지켜보다가 자동으로 해제한다.
   MovementWatcher? _movement;
+
+  // 이번 감지 동안 있었던 일 (졸음·쓰러짐 시간, 충격, 승객 알림 등)
+  // 감지를 끝내면 '운행 요약' 화면으로 보여 준다.
+  final SessionStats _stats = SessionStats();
 
   // ── 기사 얼굴 선택 (뒤 승객 구분) ────────────────────────────
   // 화면 면적의 이 비율 미만으로 작은 얼굴은 '멀리 있는 승객'으로 보고
@@ -342,6 +348,7 @@ class _DetectionScreenState extends State<DetectionScreen>
       //   (졸음 상태 그대로면 경고음이 다시 울리지 않기 때문)
       if (_emergencyReason == null && !_emergencyActive &&
           _state != DriverState.normal && mounted) {
+        _stats.onState(DriverState.normal);
         setState(() => _state = DriverState.normal);
       }
       // 처음 권한 창이 떠 있는 동안에는 _initialize 가 카메라를 켠다
@@ -412,6 +419,7 @@ class _DetectionScreenState extends State<DetectionScreen>
       //   - 비정상 → 비정상 (DROWSY ↔ COLLAPSED 등 변경) → 사운드 교체
       //   - 정상으로 복귀 → 사운드 정지
       if (newState != _state) {
+        _stats.onState(newState);
         if (newState == DriverState.normal) {
           await _stopAlert();
         } else {
@@ -522,6 +530,7 @@ class _DetectionScreenState extends State<DetectionScreen>
   // 충격이 감지됐을 때 — 그 시점에 이미 졸음·쓰러짐이면 바로 사고로 본다
   void _onImpact(double magnitude, bool simulated) {
     if (!mounted) return;
+    _stats.onImpact(magnitude, simulated: simulated);
     setState(() {}); // 디버그 표시 갱신
     // 충격 자체를 기록에 남긴다. 사고로 이어지지 않아도 남겨야
     // 나중에 '어떤 충격에서 오작동했는지' 확인할 수 있다.
@@ -605,6 +614,7 @@ class _DetectionScreenState extends State<DetectionScreen>
     // 같은 이유로 이미 떠 있고 음성 반복도 돌고 있으면 그대로 둔다
     if (_emergencyReason == reason && _emergencyRepeatTimer != null) return;
     setState(() => _emergencyReason = reason);
+    _stats.onPassengerAlert(accident: reason == EmergencyReason.accident);
     // 어떤 경고 화면이 떴는지 기록에 남긴다
     Storage.addEvent(DrowsyEvent(
       time: DateTime.now(),
@@ -782,6 +792,7 @@ class _DetectionScreenState extends State<DetectionScreen>
   void _setStopped(bool value) {
     if (_stopped == value) return;
     setState(() => _stopped = value);
+    _stats.onStopped(value);
     if (value) {
       _movement = MovementWatcher(
         onDriving: _onDrivingDetected,
@@ -1002,8 +1013,34 @@ class _DetectionScreenState extends State<DetectionScreen>
     );
   }
 
+  // 감지를 끝내고 '운행 요약' 화면으로 넘어간다.
+  //   뒤로 가기를 누르면 바로 홈으로 나가지 않고, 이번 운행 요약을 먼저 보여 준다.
+  //   요약 화면에서 뒤로 가면 홈으로 돌아간다. (pushReplacement 로 이 화면은 정리된다)
+  void _finishSession() {
+    if (_finishing) return;
+    _finishing = true;
+    _stats.finish();
+    _tts.stop();
+    _audioPlayer.stop();
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (_) => SessionSummaryScreen(stats: _stats)),
+    );
+  }
+
+  bool _finishing = false;
+
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _finishSession();
+      },
+      child: _buildScaffold(context),
+    );
+  }
+
+  Widget _buildScaffold(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('감지 화면'),

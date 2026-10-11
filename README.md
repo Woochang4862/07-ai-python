@@ -73,6 +73,14 @@
   반대 방향(주행 → 정차)은 자동으로 하지 않는다. GPS를 못 쓰면 자동 해제가 안 되므로 버튼에 그 사실이 표시되고 수동으로 풀어야 한다.
 - 정차 중에는 하단 큰 라벨도 주황색 **정차 중 · 졸음 경고 꺼짐**으로 바뀐다.
 
+### 운행 요약
+감지 화면에서 뒤로 가면 바로 나가지 않고 **이번 운행 요약**을 먼저 보여 준다(뒤로 가면 홈).
+- 시간: 총 감지 시간 / 정차 시간 / 졸음 감지가 동작한 시간
+- 졸음: 횟수, 총 졸음 시간(경보가 울린 시간), 가장 길었던 졸음
+- 위험: 쓰러짐 횟수·시간, 충격 횟수·최대 가속도, 승객 알림 횟수
+- 시각 순 사건 목록과 한 줄 총평(이상 없음 / 졸음 / 충격 / 위험 상황)
+- 요약은 화면에서만 보여 주며 저장하지 않는다(기록 화면의 감지 기록과는 별개).
+
 ### 설정 · 기록
 - 설정: 졸음 민감도 슬라이더, 경고음 on/off, 선글라스 모드
 - **민감도 자동 보정(실험)**: 눈을 크게 뜬 EAR와 감은 EAR를 카메라로 측정해
@@ -89,9 +97,11 @@ screens/
   history_screen.dart          감지 기록
   settings_screen.dart         설정
   calibration_screen.dart      EAR 자동 보정
+  session_summary_screen.dart  감지 종료 후 운행 요약 화면
 services/
   drowsy_detector.dart         상태머신 NORMAL / DROWSY / COLLAPSED
   impact_service.dart          충격 감지
+  session_summary.dart         운행 요약 집계(졸음·쓰러짐 시간, 충격, 정차 등)
   movement_watcher.dart        정차 모드 중 GPS 속도로 주행 재개 감지(자동 해제)
   rest_area_service.dart       졸음쉼터 최근접 검색, 119용 위치 문장
   storage.dart                 설정·기록 저장
