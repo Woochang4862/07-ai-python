@@ -39,6 +39,9 @@ class DrowsyDetector {
   // ML Kit classification 값(0=감음 ~ 1=뜸)이 이 값 미만이면 감은 것으로 본다.
   final double eyeOpenThreshold;   // EYE_OPEN_THRESHOLD = 0.4
 
+  // 현재 시각을 돌려주는 함수 — 테스트에서 시간을 흉내 내려고 바꿔 끼울 수 있다.
+  final DateTime Function() _clock;
+
   DrowsyDetector({
     this.earThreshold      = 0.25,
     this.drowsySeconds     = 3.0,
@@ -47,7 +50,8 @@ class DrowsyDetector {
     this.dropRatio         = 0.25,
     this.eyeOpenThreshold  = 0.4,
     this.sunglassesMode = false,
-  });
+    DateTime Function()? clock,
+  }) : _clock = clock ?? DateTime.now;
 
   // ── 내부 상태 (파이썬의 메인 루프 변수와 1:1 대응) ─────────────
   DateTime? _eyeClosedStart;     // eye_closed_start
@@ -131,7 +135,7 @@ class DrowsyDetector {
 
   // ── 상태 머신 (파이썬 check_state 와 동일한 로직) ──────────────
   DriverState update(Face? face) {
-    final now = DateTime.now();
+    final now = _clock();
     lastFaceDetected = face != null;
 
     // 1단계: 얼굴이 보이지 않을 때

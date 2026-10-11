@@ -34,8 +34,8 @@ extension EventKindText on EventKind {
 // 감지 기록 한 건
 class DrowsyEvent {
   final DateTime time;
-  final double leftEyeOpen;
-  final double rightEyeOpen;
+  // 기록 당시의 양쪽 눈 평균 EAR(눈 종횡비). 작을수록 눈을 감은 것.
+  final double ear;
   final EventKind kind;
   // 충격 기록에서만 쓰는 값 — 가속도 크기(m/s²)
   final double? magnitude;
@@ -44,8 +44,7 @@ class DrowsyEvent {
 
   DrowsyEvent({
     required this.time,
-    required this.leftEyeOpen,
-    required this.rightEyeOpen,
+    required this.ear,
     this.kind = EventKind.drowsy,
     this.magnitude,
     this.memo,
@@ -53,8 +52,7 @@ class DrowsyEvent {
 
   Map<String, dynamic> toJson() => {
         'time': time.toIso8601String(),
-        'left': leftEyeOpen,
-        'right': rightEyeOpen,
+        'ear': ear,
         'kind': kind.code,
         if (magnitude != null) 'mag': magnitude,
         if (memo != null) 'memo': memo,
@@ -62,8 +60,8 @@ class DrowsyEvent {
 
   factory DrowsyEvent.fromJson(Map<String, dynamic> json) => DrowsyEvent(
         time: DateTime.parse(json['time'] as String),
-        leftEyeOpen: (json['left'] as num).toDouble(),
-        rightEyeOpen: (json['right'] as num).toDouble(),
+        // 예전 기록은 'left'/'right' 에 같은 평균 EAR 를 저장했다 → 'left' 로 읽는다
+        ear: ((json['ear'] ?? json['left']) as num).toDouble(),
         // 'kind' 가 없으면 예전 기록이므로 졸음으로 본다
         kind: EventKindText.fromCode(json['kind'] as String?),
         magnitude: (json['mag'] as num?)?.toDouble(),

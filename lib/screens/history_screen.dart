@@ -85,8 +85,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
           : '가속도 ${e.magnitude!.toStringAsFixed(1)} m/s²';
       return e.memo == null ? mag : '$mag · ${e.memo}';
     }
-    return '왼쪽 눈 ${(e.leftEyeOpen * 100).toInt()}% / '
-        '오른쪽 눈 ${(e.rightEyeOpen * 100).toInt()}%';
+    return 'EAR ${e.ear.toStringAsFixed(2)}';
   }
 
   @override
@@ -116,7 +115,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                 )
               : ListView.separated(
                   itemCount: _events.length,
-                  separatorBuilder: (_, __) => const Divider(height: 1),
+                  separatorBuilder: (_, _) => const Divider(height: 1),
                   itemBuilder: (_, i) {
                     final e = _events[i];
                     final (icon, color) = _kindStyle(e.kind);

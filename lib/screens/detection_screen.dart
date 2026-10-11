@@ -14,6 +14,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../services/drowsy_detector.dart';
 import '../services/impact_service.dart';
+import '../services/movement_watcher.dart';
 import '../services/rest_area_service.dart';
 import '../services/storage.dart';
 import '../utils/face_image_converter.dart';
@@ -53,7 +54,8 @@ class DetectionScreen extends StatefulWidget {
   State<DetectionScreen> createState() => _DetectionScreenState();
 }
 
-class _DetectionScreenState extends State<DetectionScreen> {
+class _DetectionScreenState extends State<DetectionScreen>
+    with WidgetsBindingObserver {
   CameraController? _cameraController;
   CameraDescription? _camera;
   late final FaceDetector _faceDetector;
@@ -132,6 +134,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
   // 쓰러짐은 정차 중에도 위험하므로 계속 감지한다.
   // 안전을 위해 저장하지 않는다 — 감지 화면에 들어올 때마다 '운행 중'으로 시작.
   bool _stopped = false;
+  // 정차 모드 동안만 GPS 로 '다시 달리는지' 지켜보다가 자동으로 해제한다.
+  MovementWatcher? _movement;
 
   // ── 기사 얼굴 선택 (뒤 승객 구분) ────────────────────────────
   // 화면 면적의 이 비율 미만으로 작은 얼굴은 '멀리 있는 승객'으로 보고
@@ -148,6 +152,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
     // 감지 화면에 있는 동안 화면이 꺼지지 않게 한다.
     // (운전 중 화면이 꺼지면 카메라·졸음 감지가 멈추므로)
     WakelockPlus.enable();
+    // 앱이 백그라운드로 갔다 돌아올 때 카메라를 다시 켜기 위해 구독
+    WidgetsBinding.instance.addObserver(this);
     // ML Kit 얼굴 검출기 초기화
     //   enableContours: 눈 윤곽 16개 점 추출 (EAR 계산용)
     //   enableClassification: 눈 열림 확률·미소 확률 (보조 지표)
@@ -247,31 +253,100 @@ class _DetectionScreenState extends State<DetectionScreen> {
       return;
     }
 
-    // 3) 전면 카메라 초기화
-    final cameras = await availableCameras();
-    if (cameras.isEmpty) {
-      if (mounted) setState(() => _initStatus = '카메라를 찾을 수 없습니다');
-      return;
+    // 3) 전면 카메라 초기화 + 4) 매 프레임 콜백 등록
+    _initialized = true; // 이후 백그라운드에서 돌아오면 카메라를 다시 켠다
+    await _startCamera();
+  }
+
+  // 카메라를 켜고 프레임 스트림을 시작한다.
+  // 처음 켤 때와, 백그라운드에서 돌아왔을 때 모두 이 함수를 쓴다.
+  bool _cameraStarting = false;
+  Future<void> _startCamera() async {
+    if (_cameraStarting || _cameraController != null) return;
+    _cameraStarting = true;
+    try {
+      final cameras = await availableCameras();
+      if (cameras.isEmpty) {
+        if (mounted) setState(() => _initStatus = '카메라를 찾을 수 없습니다');
+        return;
+      }
+      _camera = cameras.firstWhere(
+        (c) => c.lensDirection == CameraLensDirection.front,
+        orElse: () => cameras.first,
+      );
+
+      final controller = CameraController(
+        _camera!,
+        ResolutionPreset.medium,
+        enableAudio: false,
+        imageFormatGroup: Platform.isAndroid
+            ? ImageFormatGroup.nv21
+            : ImageFormatGroup.bgra8888,
+      );
+      await controller.initialize();
+      // 초기화하는 동안 화면이 닫혔거나 다시 백그라운드로 갔으면 바로 정리
+      if (!mounted || _inBackground) {
+        await controller.dispose();
+        return;
+      }
+      _cameraController = controller;
+      setState(() => _isCameraReady = true);
+
+      await controller.startImageStream(_onCameraFrame);
+    } catch (_) {
+      if (mounted) setState(() => _initStatus = '카메라를 켜지 못했습니다');
+    } finally {
+      _cameraStarting = false;
     }
-    _camera = cameras.firstWhere(
-      (c) => c.lensDirection == CameraLensDirection.front,
-      orElse: () => cameras.first,
-    );
+  }
 
-    _cameraController = CameraController(
-      _camera!,
-      ResolutionPreset.medium,
-      enableAudio: false,
-      imageFormatGroup: Platform.isAndroid
-          ? ImageFormatGroup.nv21
-          : ImageFormatGroup.bgra8888,
-    );
-    await _cameraController!.initialize();
-    if (!mounted) return;
-    setState(() => _isCameraReady = true);
+  // 카메라 스트림을 멈추고 자원을 반납한다.
+  Future<void> _stopCamera() async {
+    final controller = _cameraController;
+    _cameraController = null;
+    if (mounted) setState(() => _isCameraReady = false);
+    if (controller == null) return;
+    try {
+      if (controller.value.isStreamingImages) {
+        await controller.stopImageStream();
+      }
+    } catch (_) {/* 이미 멈춘 경우 */}
+    try {
+      await controller.dispose();
+    } catch (_) {}
+  }
 
-    // 4) 매 프레임 콜백 등록
-    await _cameraController!.startImageStream(_onCameraFrame);
+  // ── 앱 라이프사이클 ───────────────────────────────────────────
+  // 졸음쉼터 길 안내(지도 앱)나 119 통화 화면으로 넘어가거나, 화면이 잠기면
+  // 안드로이드가 카메라를 빼앗는다. 그대로 두면 돌아와도 카메라가 죽은 채라
+  // 감지가 조용히 멈춘다. → 나갈 때 카메라를 정리하고, 돌아오면 다시 켠다.
+  bool _inBackground = false;
+  bool _initialized = false; // 권한 확인까지 끝나 카메라를 켤 수 있는 상태인지
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      if (_inBackground) return;
+      _inBackground = true;
+      // 카메라가 없으면 감지도 없으므로, 졸음 경고음이 계속 울리지 않게 끈다.
+      // (긴급 화면·카운트다운은 별개라 건드리지 않는다)
+      _audioPlayer.stop();
+      _stopCamera();
+    } else if (state == AppLifecycleState.resumed) {
+      if (!_inBackground) return;
+      _inBackground = false;
+      // 돌아온 시점부터 다시 판정한다 — 자리를 비운 동안의 타이머는 버린다.
+      _detector.reset();
+      // 긴급 상황이 아니면 상태를 정상으로 되돌린다.
+      //   (졸음 상태 그대로면 경고음이 다시 울리지 않기 때문)
+      if (_emergencyReason == null && !_emergencyActive &&
+          _state != DriverState.normal && mounted) {
+        setState(() => _state = DriverState.normal);
+      }
+      // 처음 권한 창이 떠 있는 동안에는 _initialize 가 카메라를 켠다
+      if (_initialized) _startCamera();
+    }
   }
 
   // 여러 얼굴 중 '기사' 얼굴을 고른다.
@@ -361,8 +436,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
     // 기록 저장 (위험 상태 진입/전환 1회만)
     await Storage.addEvent(DrowsyEvent(
       time: DateTime.now(),
-      leftEyeOpen: _detector.lastEar,
-      rightEyeOpen: _detector.lastEar,
+      ear: _detector.lastEar,
       kind: state == DriverState.collapsed
           ? EventKind.collapsed
           : EventKind.drowsy,
@@ -453,8 +527,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
     // 나중에 '어떤 충격에서 오작동했는지' 확인할 수 있다.
     Storage.addEvent(DrowsyEvent(
       time: DateTime.now(),
-      leftEyeOpen: _detector.lastEar,
-      rightEyeOpen: _detector.lastEar,
+      ear: _detector.lastEar,
       kind: EventKind.impact,
       magnitude: magnitude,
       memo: simulated ? '테스트 버튼' : null,
@@ -535,8 +608,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
     // 어떤 경고 화면이 떴는지 기록에 남긴다
     Storage.addEvent(DrowsyEvent(
       time: DateTime.now(),
-      leftEyeOpen: _detector.lastEar,
-      rightEyeOpen: _detector.lastEar,
+      ear: _detector.lastEar,
       kind: reason == EmergencyReason.accident
           ? EventKind.alertAccident
           : EventKind.alertCollapsed,
@@ -679,6 +751,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
     _emergencyTimer?.cancel();
     _routeBarTimer?.cancel();
     _impact?.stop();
+    _movement?.stop();
+    WidgetsBinding.instance.removeObserver(this);
     // 감지 화면을 벗어나면 화면 꺼짐 방지 해제 (배터리 절약)
     WakelockPlus.disable();
     super.dispose();
@@ -702,19 +776,57 @@ class _DetectionScreenState extends State<DetectionScreen> {
     }
   }
 
+  // 정차 모드를 켜거나 끈다.
+  //   켤 때: GPS 감시 시작 (정차는 사람이 직접 누른 경우에만 켜진다)
+  //   끌 때: GPS 감시 중지 — 버튼을 직접 눌렀든, 달려서 자동으로 풀렸든 같다.
+  void _setStopped(bool value) {
+    if (_stopped == value) return;
+    setState(() => _stopped = value);
+    if (value) {
+      _movement = MovementWatcher(
+        onDriving: _onDrivingDetected,
+        onStatusChanged: () {
+          if (mounted) setState(() {});
+        },
+      )..start();
+    } else {
+      _movement?.stop();
+      _movement = null;
+    }
+  }
+
+  // GPS 로 '확실히 달리는 중'이 확인됨 → 정차 모드를 자동으로 해제한다.
+  void _onDrivingDetected() {
+    if (!mounted || !_stopped) return;
+    _setStopped(false);
+    HapticFeedback.mediumImpact();
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(
+        content: Text('주행이 감지되어 정차 모드를 해제했습니다. 졸음 감지가 켜졌습니다.'),
+        duration: Duration(seconds: 4),
+      ));
+  }
+
   // 정차 모드 토글 버튼 — 기사가 직접 누른다.
   //   운행 중 → 파랑 "🚌 운행 중 · 눌러서 정차"      (졸음·쓰러짐 모두 감지)
   //   정차 중 → 주황 "⏸ 정차 중 · 눌러서 운행 시작"  (졸음 경고만 끔, 쓰러짐은 감지)
+  //   정차 중에는 GPS 로 다시 달리는지 지켜보고, 달리면 자동으로 '운행 중'이 된다.
+  //   GPS 를 못 쓰면 자동 해제가 안 되므로 버튼에 그 사실을 적어 준다.
   Widget _buildStopToggle() {
     final color = _stopped ? Colors.orange : Colors.blue;
-    final text =
-        _stopped ? '⏸ 정차 중 · 눌러서 운행 시작' : '🚌 운행 중 · 눌러서 정차';
+    final gpsOk = _movement?.available ?? false;
+    final text = !_stopped
+        ? '🚌 운행 중 · 눌러서 정차'
+        : (gpsOk
+            ? '⏸ 정차 중 · 달리면 자동 해제'
+            : '⏸ 정차 중 · 눌러서 운행 시작\n(GPS 없음 — 자동 해제 안 됨)');
     return Material(
       color: color.withValues(alpha: 0.9),
       borderRadius: BorderRadius.circular(10),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
-        onTap: () => setState(() => _stopped = !_stopped),
+        onTap: () => _setStopped(!_stopped),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           child: Text(
@@ -1100,11 +1212,18 @@ class _DetectionScreenState extends State<DetectionScreen> {
             child: Container(
               padding: const EdgeInsets.all(20),
               decoration: BoxDecoration(
-                color: _stateColor(_state).withValues(alpha: 0.92),
+                // 정차 중이고 별일 없으면 주황 "정차 중"으로 보여 준다.
+                // (졸음 감지가 꺼져 있다는 사실이 큰 라벨에서도 보이도록)
+                color: (_stopped && _state == DriverState.normal
+                        ? Colors.orange
+                        : _stateColor(_state))
+                    .withValues(alpha: 0.92),
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Text(
-                _stateText(_state),
+                _stopped && _state == DriverState.normal
+                    ? '⏸ 정차 중 · 졸음 경고 꺼짐'
+                    : _stateText(_state),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: Colors.white,

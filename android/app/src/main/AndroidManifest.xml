@@ -2,9 +2,7 @@
 
     <!-- 카메라 사용 권한 (20회차: camera 패키지 필수) -->
     <uses-permission android:name="android.permission.CAMERA" />
-    <!-- 마이크 (추후 확장용) -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- 위치 권한 (실험 기능: GPS 속도로 정지 시 감지 끄기) -->
+    <!-- 위치 권한 (졸음쉼터 안내·119 위치 문장, 정차 모드 자동 해제용 GPS 속도) -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <!-- 카메라 하드웨어 필수 선언 -->

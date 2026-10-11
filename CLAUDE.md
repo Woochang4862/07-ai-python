@@ -15,6 +15,7 @@
 - `services/drowsy_detector` — 상태머신 NORMAL / DROWSY / COLLAPSED
   - 졸음: 눈 감김 3초. 눈 감김 = (EAR < 임계값) OR (눈 뜸 확률 < 0.4)
   - 쓰러짐: 얼굴 2초 사라짐 / 고개 기울기 30° 초과 / 프레임 간 얼굴이 아래로 0.25 이상 하락
+- `services/movement_watcher` — 정차 모드 중에만 GPS 감시. 15km/h 이상 연속 3회(정확도 50m 초과 값 무시, speedAccuracy 차감) → 정차 모드 자동 해제
 - `services/impact_service` — userAccelerometer 크기 15 m/s²(≈1.5G) 이상 = 충격, 3초 쿨다운
 - `services/rest_area_service` — `assets/data/rest_areas.csv`(졸음쉼터 253곳) 최근접 검색, 119용 위치 문장 생성
 - `services/storage` — 설정/기록(최근 100건)
@@ -25,8 +26,9 @@
 경고음 반복+진동+잠 깨우는 TTS 안내, 졸음쉼터 안내(경보 해제 후 3분간 바, 카카오맵 연동),
 쓰러짐 3초 → 승객용 긴급 화면+119 버튼+현재 위치, 충격+졸음/쓰러짐 → 10초 카운트다운 후 119 통화화면
 (자동 발신 안 함, 오신고 방지), 감지 기록, 설정(민감도 슬라이더/소리/선글라스 모드/개발자 옵션),
-정차 모드(감지 화면 왼쪽 위 토글 버튼, 기사가 직접 누름 — 졸음 경고만 끄고 쓰러짐은 유지, 저장 안 함).
-실험: 민감도 자동 보정. (GPS 기반 정차 감지는 제거됨 — speed_service 삭제)
+정차 모드(감지 화면 왼쪽 위 토글 버튼, 기사가 직접 누름 — 졸음 경고·눈 감김 타이머만 멈추고 쓰러짐은 유지, 저장 안 함).
+정차 중 GPS 로 주행 재개가 확인되면 자동 해제(GPS 기반 '정차 진입'은 없음). 앱 백그라운드 복귀 시 카메라 재시작.
+실험: 민감도 자동 보정.
 
 ## 현재 상황
 - iPhone 테스트에서 **Samsung Galaxy(Android)** 테스트로 전환 중. PC는 Windows (`C:\Users\Coding\Desktop\06-codefair-project`), 터미널은 Warp + Claude CLI.
@@ -60,7 +62,7 @@
 
 ## 알려진 사소한 문제
 - `detection_screen.dart` 충격 테스트 버튼 주석은 "10초"인데 실제 `_impactWindow`는 5초.
-- 기록의 `leftEyeOpen`/`rightEyeOpen`에 평균 EAR 값이 동일하게 저장됨 (필드명과 내용 불일치).
+- 기록 필드는 `ear` 하나로 정리됨 (예전 기록의 `left` 키는 읽을 때 호환).
 
 ## 작업 규칙
 - 코드 주석·UI 문구는 기존처럼 한국어. 기존 스타일(상세한 한국어 주석) 유지.
