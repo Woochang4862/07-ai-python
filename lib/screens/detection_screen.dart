@@ -69,6 +69,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
   bool _soundOn = true;
   // 개발자 옵션 — 켜면 충격 테스트 버튼과 가속도 값이 화면에 나온다
   bool _devMode = false;
+  // 개발자 옵션 — 켜면 화면 위쪽에 EAR·기울기 등 디버그 정보창이 나온다
+  bool _showDebugInfo = false;
 
   // ── 졸음 감지 시 안내 ─────────────────────────────────────────
   //   음성: 잠을 깨는 행동 권하기 (창문 열기 등)
@@ -211,6 +213,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
     final threshold = await Storage.loadThreshold();
     _soundOn = await Storage.loadSoundOn();
     _devMode = await Storage.loadDevMode();
+    _showDebugInfo = await Storage.loadDebugInfo();
     final sgMode = await Storage.loadSunglassesMode();
 
     // 파이썬 18_state_machine.py 의 임계값을 그대로 사용.
@@ -319,17 +322,15 @@ class _DetectionScreenState extends State<DetectionScreen> {
       // 기사로 볼 만한 얼굴이 없으면 null → 기존 '얼굴 사라짐 → 쓰러짐' 작동.
       final face = _pickDriverFace(faces, image.width, image.height);
 
-      // 알고리즘 본체에 위임 → 새 상태 반환
-      var newState = _detector.update(face);
-
       // 정차 모드 ──────────────────────────────────────────────────
-      // 기사가 '정차 중' 버튼을 눌러 두었으면(정류장·신호 대기) '졸음' 판정만
-      // 무시하고 '정상'으로 둔다. 정차 중 잠깐 눈을 감아도 경고가 울리지 않게
-      // 하기 위함. 쓰러짐(COLLAPSED)은 정차 중에도 위험하므로 그대로 유지한다.
-      // (버튼을 다시 눌러 '운행 중'으로 바꾸면 졸음 감지도 다시 켜진다)
-      if (_stopped && newState == DriverState.drowsy) {
-        newState = DriverState.normal;
-      }
+      // 기사가 '정차 중' 버튼을 눌러 두었으면(정류장·신호 대기) 졸음 판정과
+      // 눈 감김 타이머를 멈춘다. 정차 중 잠깐 눈을 감아도 경고가 울리지 않게
+      // 하기 위함. 쓰러짐(COLLAPSED)은 정차 중에도 위험하므로 그대로 감지한다.
+      // (버튼을 다시 눌러 '운행 중'으로 바꾸면 그 순간부터 다시 3초를 센다)
+      _detector.drowsyPaused = _stopped;
+
+      // 알고리즘 본체에 위임 → 새 상태 반환
+      final newState = _detector.update(face);
 
       // 상태 전환 처리
       //   - 비정상 상태로 진입 → 알림 시작 (사운드 무한반복)
@@ -932,88 +933,100 @@ class _DetectionScreenState extends State<DetectionScreen> {
               ),
             ),
 
-          // ── 상단 디버그 (EAR / 기울기 / 얼굴 검출) ──────────────
+          // ── 상단 영역: 디버그 정보창 / 정차 버튼 / 개발자 테스트 ────
+          //   서로 겹치지 않도록 위에서 아래로 한 줄씩 쌓는다.
+          //   (정보창은 줄바꿈으로 높이가 달라지므로 따로 위치를 박지 않는다)
           Positioned(
             left: 16,
             right: 16,
             top: 16,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.55),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Text(
-                '얼굴 ${_detector.lastFaceDetected ? "✓" : "✗"}   '
-                'EAR ${_detector.lastEar.toStringAsFixed(2)}   '
-                '눈뜸 ${_detector.lastEyeOpenProb == null ? "-" : _detector.lastEyeOpenProb!.toStringAsFixed(2)}'
-                '${_detector.lastUsedProb ? "*" : ""}   '
-                '기울기 ${_detector.lastTiltDeg.toStringAsFixed(1)}°   '
-                '크기 ${(_driverSizeRatio * 100).toStringAsFixed(1)}%',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 14,
-                  fontFamily: 'monospace',
-                ),
-              ),
-            ),
-          ),
-
-          // ── 개발자 옵션: 충격 감지 테스트 ───────────────────────
-          //   설정 → 개발자 옵션 → 충격 테스트 를 켰을 때만 나온다.
-          //   실제로 차를 들이받아 볼 수 없으므로, 버튼으로 '지금 충격이
-          //   있었다'고 알려 사고 판정 흐름을 확인한다.
-          //   현재 가속도(m/s²)와 최대값도 같이 보여 기준값을 정하는 데 쓴다.
-          if (_devMode)
-          Positioned(
-            right: 16,
-            top: 56,
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.55),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    '가속도 ${(_impact?.lastMagnitude ?? 0).toStringAsFixed(1)}'
-                    ' / 최대 ${(_impact?.peakMagnitude ?? 0).toStringAsFixed(1)}',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 13,
-                      fontFamily: 'monospace',
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 6),
-                // 짧게 누르기: 충격만 발생 (10초 안에 졸음·쓰러짐이면 사고 판정)
-                // 길게 누르기: 신고 카운트다운 화면을 바로 확인
-                GestureDetector(
-                  onLongPress: _startEmergency,
-                  child: FilledButton.icon(
-                  onPressed: () => _impact?.simulate(),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: Colors.deepPurple,
+                // 디버그 정보창 (EAR / 기울기 / 얼굴 검출)
+                //   설정 → 개발자 옵션 → 디버그 정보창 으로 켜고 끈다.
+                if (_showDebugInfo)
+                  Container(
                     padding: const EdgeInsets.symmetric(
                         horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      '얼굴 ${_detector.lastFaceDetected ? "✓" : "✗"}   '
+                      'EAR ${_detector.lastEar.toStringAsFixed(2)}   '
+                      '눈뜸 ${_detector.lastEyeOpenProb == null ? "-" : _detector.lastEyeOpenProb!.toStringAsFixed(2)}'
+                      '${_detector.lastUsedProb ? "*" : ""}   '
+                      '기울기 ${_detector.lastTiltDeg.toStringAsFixed(1)}°   '
+                      '크기 ${(_driverSizeRatio * 100).toStringAsFixed(1)}%',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
                   ),
-                  icon: const Icon(Icons.bolt, size: 18),
-                  label: const Text('충격 테스트',
-                      style: TextStyle(fontSize: 13)),
-                  ),
+                if (_showDebugInfo) const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // 정차 모드 토글 (기사가 직접 누름)
+                    //   충격 테스트와 한 줄에 놓이면 가로가 모자랄 수 있으므로
+                    //   Flexible 로 감싸 남는 폭 안에서 글자가 줄바꿈되게 한다.
+                    //   (안 감싸면 'RIGHT OVERFLOWED' 줄무늬가 생긴다)
+                    Flexible(child: _buildStopToggle()),
+                    const SizedBox(width: 8),
+                    // ── 개발자 옵션: 충격 감지 테스트 ─────────────────
+                    //   설정 → 개발자 옵션 → 충격 테스트 를 켰을 때만 나온다.
+                    //   실제로 차를 들이받아 볼 수 없으므로, 버튼으로 '지금 충격이
+                    //   있었다'고 알려 사고 판정 흐름을 확인한다.
+                    //   현재 가속도(m/s²)와 최대값도 같이 보여 기준값을 정하는 데 쓴다.
+                    if (_devMode)
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.55),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              '가속도 ${(_impact?.lastMagnitude ?? 0).toStringAsFixed(1)}'
+                              ' / 최대 ${(_impact?.peakMagnitude ?? 0).toStringAsFixed(1)}',
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          // 짧게 누르기: 충격만 발생 (5초 안에 졸음·쓰러짐이면 사고 판정)
+                          // 길게 누르기: 신고 카운트다운 화면을 바로 확인
+                          GestureDetector(
+                            onLongPress: _startEmergency,
+                            child: FilledButton.icon(
+                              onPressed: () => _impact?.simulate(),
+                              style: FilledButton.styleFrom(
+                                backgroundColor: Colors.deepPurple,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 8),
+                              ),
+                              icon: const Icon(Icons.bolt, size: 18),
+                              label: const Text('충격 테스트',
+                                  style: TextStyle(fontSize: 13)),
+                            ),
+                          ),
+                        ],
+                      ),
+                  ],
                 ),
               ],
             ),
-          ),
-
-          // ── 정차 모드 토글 (기사가 직접 누름) ───────────────────
-          Positioned(
-            left: 16,
-            top: 56,
-            child: _buildStopToggle(),
           ),
 
           // ── 긴급 화면 (하나로 통합) ─────────────────────────────

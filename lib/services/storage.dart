@@ -79,6 +79,7 @@ class Storage {
   static const _kSunglassesMode = 'sunglasses_mode';
   // ── 실험 기능(experimental-feature) 설정 키 ────────────────────
   static const _kDevMode = 'dev_mode';                // 개발자 옵션
+  static const _kDebugInfo = 'debug_info';            // 감지 화면 디버그 정보창
 
   // ── 설정 ──────────────────────────────────────────────────────
   static Future<double> loadThreshold() async {
@@ -122,6 +123,18 @@ class Storage {
   static Future<void> saveDevMode(bool v) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kDevMode, v);
+  }
+
+  // 켜면 감지 화면 위쪽에 EAR·기울기·얼굴 크기 등 디버그 정보창이 나온다.
+  // 개발·튜닝용이라 기본값은 꺼짐.
+  static Future<bool> loadDebugInfo() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_kDebugInfo) ?? false;
+  }
+
+  static Future<void> saveDebugInfo(bool v) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kDebugInfo, v);
   }
 
   // ── 기록 ──────────────────────────────────────────────────────

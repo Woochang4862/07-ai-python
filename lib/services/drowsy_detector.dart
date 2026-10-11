@@ -54,6 +54,9 @@ class DrowsyDetector {
   DateTime? _faceMissingStart;   // face_missing_start
   double?   _prevFaceY;          // prev_face_y
 
+  // 정차 모드 — true 면 졸음(눈 감김) 판정과 타이머를 멈춘다. 쓰러짐은 계속 감지.
+  bool drowsyPaused = false;
+
   // 마지막 프레임 결과 (디버그/UI 표시용)
   double lastEar = 1.0;
   double lastTiltDeg = 0.0;
@@ -200,6 +203,14 @@ class DrowsyDetector {
     //   (2) 고개가 30° 이상 기울어짐 → 옆으로 쓰러짐
     if (lastTiltDeg.abs() > tiltThresholdDeg) {
       return DriverState.collapsed;
+    }
+
+    // 정차 중(drowsyPaused)에는 눈 감김 타이머를 멈추고 0으로 되돌린다.
+    //   → 정차 중 눈을 감고 있다가 '운행 시작'을 눌러도, 그 순간부터
+    //     다시 3초를 센다. (쓰러짐 판정은 위에서 이미 끝났으므로 영향 없음)
+    if (drowsyPaused) {
+      _eyeClosedStart = null;
+      return DriverState.normal;
     }
 
     // 3단계: 졸음 감지 (EAR 또는 눈 뜸 확률로 판단)

@@ -14,6 +14,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _soundOn = true;
   bool _sunglassesMode = false;
   bool _devMode = false; // 개발자 옵션
+  bool _debugInfo = false; // 개발자 옵션: 감지 화면 디버그 정보창
   bool _loading = true;
 
   @override
@@ -27,12 +28,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final s = await Storage.loadSoundOn();
     final sg = await Storage.loadSunglassesMode();
     final d = await Storage.loadDevMode();
+    final di = await Storage.loadDebugInfo();
     if (!mounted) return;
     setState(() {
       _threshold = t;
       _soundOn = s;
       _sunglassesMode = sg;
       _devMode = d;
+      _debugInfo = di;
       _loading = false;
     });
   }
@@ -134,6 +137,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
               '개발자 옵션',
               style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
             ),
+          ),
+          SwitchListTile(
+            secondary: const Icon(Icons.analytics_outlined),
+            title: const Text('디버그 정보창'),
+            subtitle: const Text(
+              '감지 화면 위쪽에 얼굴·EAR·눈뜸·기울기·크기 값을 표시합니다',
+            ),
+            value: _debugInfo,
+            onChanged: (v) async {
+              setState(() => _debugInfo = v);
+              await Storage.saveDebugInfo(v);
+            },
           ),
           SwitchListTile(
             secondary: const Icon(Icons.bolt),
