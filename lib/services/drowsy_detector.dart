@@ -27,28 +27,44 @@ extension DriverStateLabel on DriverState {
   }
 }
 
+// 이번 프레임의 EAR 을 어느 눈의 윤곽에서 얻었는지
+//   both  : 두 눈 모두 → 평균 EAR
+//   left/right : 한쪽 눈만 윤곽을 얻음 → 그 눈의 EAR 하나로 판정
+//   none  : 두 눈 다 못 얻음 → EAR 을 잴 수 없어 졸음 판정 불가
+enum EyeSource { none, both, left, right }
+
+extension EyeSourceText on EyeSource {
+  bool get available => this != EyeSource.none;
+
+  // 디버그 정보창 표시용
+  String get mark {
+    switch (this) {
+      case EyeSource.both:  return '✓';
+      case EyeSource.left:
+      case EyeSource.right: return '✓(한쪽)';
+      case EyeSource.none:  return '✗';
+    }
+  }
+}
+
 class DrowsyDetector {
   // ── 임계값 (파이썬 18_state_machine.py 와 동일) ───────────────
   final double earThreshold;       // EAR_THRESHOLD     = 0.25
-  final double drowsySeconds;      // DROWSY_SECONDS    = 3.0
+  final double drowsySeconds;      // DROWSY_SECONDS    = 1.49
   final double tiltThresholdDeg;   // TILT_THRESHOLD    = 30.0
   final bool sunglassesMode;
   final double missingSeconds;     // MISSING_SECONDS   = 2.0
   final double dropRatio;          // DROP_RATIO        = 0.25
-  // 눈 윤곽(EAR)을 못 쓸 때 대체로 쓰는 '눈 뜸 확률' 임계값.
-  // ML Kit classification 값(0=감음 ~ 1=뜸)이 이 값 미만이면 감은 것으로 본다.
-  final double eyeOpenThreshold;   // EYE_OPEN_THRESHOLD = 0.4
 
   // 현재 시각을 돌려주는 함수 — 테스트에서 시간을 흉내 내려고 바꿔 끼울 수 있다.
   final DateTime Function() _clock;
 
   DrowsyDetector({
     this.earThreshold      = 0.25,
-    this.drowsySeconds     = 3.0,
+    this.drowsySeconds     = 1.49,
     this.tiltThresholdDeg  = 30.0,
     this.missingSeconds    = 2.0,
     this.dropRatio         = 0.25,
-    this.eyeOpenThreshold  = 0.4,
     this.sunglassesMode = false,
     DateTime Function()? clock,
   }) : _clock = clock ?? DateTime.now;
@@ -65,8 +81,10 @@ class DrowsyDetector {
   double lastEar = 1.0;
   double lastTiltDeg = 0.0;
   bool   lastFaceDetected = false;
-  double? lastEyeOpenProb;  // 마지막 눈 뜸 확률(없으면 null)
-  bool   lastUsedProb = false; // 이번 프레임에 EAR 대신 확률을 썼는지(디버그용)
+  // 이번 프레임에 어느 눈에서 EAR 을 얻었는지 (none 이면 졸음 판정 불가)
+  EyeSource lastEyeSource = EyeSource.none;
+  // 눈 윤곽을 하나라도 얻었는지
+  bool get lastContoursOk => lastEyeSource.available;
 
   // ── 두 점 사이 유클리드 거리 (파이썬 distance 함수) ───────────
   double _dist(Point<int> a, Point<int> b) {
@@ -86,8 +104,9 @@ class DrowsyDetector {
   //   - 세로1 : 가로 1/3 지점의 위/아래 점 거리
   //   - 세로2 : 가로 2/3 지점의 위/아래 점 거리
   // 이 방식으로 파이썬 6랜드마크 EAR 와 같은 의미의 비율을 얻는다.
-  double _calculateEar(List<Point<int>> contour) {
-    if (contour.length < 4) return 1.0;
+  //   윤곽이 모자라거나 모양이 깨져 계산할 수 없으면 null (그 눈은 쓰지 않는다).
+  double? _calculateEar(List<Point<int>> contour) {
+    if (contour.length < 4) return null;
 
     // x 좌표 기준 정렬 → 가로 양 끝점 확보
     final byX = List<Point<int>>.from(contour)
@@ -95,7 +114,7 @@ class DrowsyDetector {
     final left  = byX.first;
     final right = byX.last;
     final horizontal = _dist(left, right);
-    if (horizontal == 0) return 1.0;
+    if (horizontal == 0) return null;
 
     // 가로 1/3, 2/3 지점 x 좌표
     final x1 = left.x + (right.x - left.x) * 1 ~/ 3;
@@ -105,7 +124,7 @@ class DrowsyDetector {
     final midY = (left.y + right.y) / 2;
     final upper = contour.where((p) => p.y < midY).toList();
     final lower = contour.where((p) => p.y > midY).toList();
-    if (upper.isEmpty || lower.isEmpty) return 1.0;
+    if (upper.isEmpty || lower.isEmpty) return null;
 
     // 가장 가까운 x 위치의 위/아래 점을 골라서 세로 거리 계산
     Point<int> nearestX(List<Point<int>> list, int targetX) {
@@ -119,22 +138,40 @@ class DrowsyDetector {
     return (v1 + v2) / (2.0 * horizontal);
   }
 
-  // ── 양쪽 눈 평균 EAR 만 계산 (상태머신 부작용 없음) ────────────
-  // 민감도 자동 보정 화면에서 사용한다.
-  //   - 얼굴/눈 윤곽이 없으면 null 반환 (샘플에서 제외)
-  //   - update() 와 달리 내부 타이머·이전 위치를 건드리지 않는다.
-  double? computeEar(Face? face) {
-    if (face == null) return null;
-    final leftContour  = face.contours[FaceContourType.leftEye]?.points ?? [];
-    final rightContour = face.contours[FaceContourType.rightEye]?.points ?? [];
-    if (leftContour.isEmpty || rightContour.isEmpty) return null;
-    final earL = _calculateEar(leftContour);
-    final earR = _calculateEar(rightContour);
-    return (earL + earR) / 2.0;
+  // ── 얼굴의 눈 윤곽에서 EAR 읽기 ───────────────────────────────
+  //   두 눈 모두 쓸 수 있으면 평균, 한쪽만 쓸 수 있으면 그 눈의 EAR, 둘 다
+  //   못 쓰면 ear=null. (EAR 은 눈 하나의 가로세로 비율이라 한 눈만으로도
+  //   감김을 판단할 수 있고, 졸음일 때는 두 눈이 함께 감긴다.)
+  //   쓸 수 없는 눈의 값(1.0 등)을 평균에 섞지 않는다.
+  ({double? ear, EyeSource source}) _readEar(Face? face) {
+    if (face == null) return (ear: null, source: EyeSource.none);
+    final earL = _calculateEar(
+        face.contours[FaceContourType.leftEye]?.points ?? const []);
+    final earR = _calculateEar(
+        face.contours[FaceContourType.rightEye]?.points ?? const []);
+    if (earL != null && earR != null) {
+      return (ear: (earL + earR) / 2.0, source: EyeSource.both);
+    }
+    if (earL != null) return (ear: earL, source: EyeSource.left);
+    if (earR != null) return (ear: earR, source: EyeSource.right);
+    return (ear: null, source: EyeSource.none);
   }
 
+  // ── EAR 만 계산 (상태머신 부작용 없음) ─────────────────────────
+  // 민감도 자동 보정 화면에서 사용한다. 판정(update)과 같은 규칙으로 읽는다.
+  //   - 얼굴/눈 윤곽이 없으면 null 반환 (샘플에서 제외)
+  //   - update() 와 달리 내부 타이머·이전 위치를 건드리지 않는다.
+  double? computeEar(Face? face) => _readEar(face).ear;
+
   // ── 상태 머신 (파이썬 check_state 와 동일한 로직) ──────────────
-  DriverState update(Face? face) {
+  // 이번 프레임에 눈(EAR)이 필요한가. 정차 모드·선글라스 모드에서는 졸음 판정에
+  // 눈을 쓰지 않으므로 false → 호출하는 쪽이 눈 윤곽 추출(2단계)을 건너뛸 수 있다.
+  bool get needsEyes => !drowsyPaused && !sunglassesMode;
+
+  // face    : 기사 얼굴 (위치·기울기 판정용)
+  // eyeFace : 눈 윤곽(EAR)을 읽을 얼굴. 기사 얼굴만 잘라 다시 검출한 결과
+  //           (DriverFaceReader 의 2단계). 생략하면 face 에서 윤곽을 읽는다.
+  DriverState update(Face? face, {Face? eyeFace}) {
     final now = _clock();
     lastFaceDetected = face != null;
 
@@ -144,6 +181,9 @@ class DrowsyDetector {
       _eyeClosedStart = null;
       lastEar = 0.0;
       lastTiltDeg = 0.0;
+      // 얼굴이 없으면 눈 윤곽도 없다. 여기서 비우지 않으면 직전 프레임 값이 남아
+      // '얼굴 ✗ 인데 윤곽 ✓' 같은 모순된 표시가 나온다.
+      lastEyeSource = EyeSource.none;
       // 일정 시간 지속되면 쓰러짐으로 본다
       if (now.difference(_faceMissingStart!).inMilliseconds >=
           (missingSeconds * 1000)) {
@@ -156,31 +196,25 @@ class DrowsyDetector {
     _faceMissingStart = null;
 
     // ── 눈 감김 판단 ──────────────────────────────────────────────
-    // 1순위: 눈 윤곽으로 EAR 계산 (정밀, 보정값과 직접 비교)
-    // 2순위: 윤곽이 없을 때 → ML Kit '눈 뜸 확률'로 대체
-    //   얼굴이 여러 개면 ML Kit 은 가장 두드러진 얼굴 하나에만 윤곽을 주므로,
-    //   기사 얼굴의 윤곽이 빠져 EAR 이 1.0(눈 뜸)으로 잘못 나올 수 있다.
-    //   이때 얼굴 수와 무관하게 안정적인 '눈 뜸 확률'로 판단해 졸음을 놓치지 않는다.
-    final leftContour  = face.contours[FaceContourType.leftEye]?.points ?? [];
-    final rightContour = face.contours[FaceContourType.rightEye]?.points ?? [];
-    final contoursOk = leftContour.length >= 4 && rightContour.length >= 4;
-    final earL = _calculateEar(leftContour);
-    final earR = _calculateEar(rightContour);
-    lastEar = (earL + earR) / 2.0;
+    // 눈 윤곽 점으로 EAR 을 계산해 설정한 임계값(민감도)과 직접 비교한다.
+    //   이 앱의 졸음 판정은 EAR 하나만 쓴다. ML Kit 이 따로 주는 '눈 뜸 확률'
+    //   같은 분류 값은 쓰지 않는다 (판정 기준을 우리가 계산한 EAR 로 통일).
+    //   ML Kit 은 가장 두드러진 얼굴 하나에만 윤곽을 주므로, 윤곽을 못 얻은
+    //   프레임(두 눈 다 못 얻음, lastContoursOk=false)은 눈 뜸으로 보지 않고
+    //   감김 타이머를 초기화한다. 한쪽 눈만 얻었다면 그 눈으로 판정한다.
+    //   ※ 어느 얼굴에 윤곽을 줄지는 ML Kit 이 정한다. 우리가 고른 '가장 큰 얼굴'
+    //     (감지 화면의 기사 얼굴 선택)은 윤곽을 받는다는 보장이 없다. 지금은
+    //     minFaceSize 로 작은 얼굴을 미리 걸러 두 얼굴이 겹칠 가능성만 줄인다.
+    //   한쪽 눈 윤곽만 얻어도 그 눈의 EAR 로 판정한다 (_readEar 참고).
+    final read = _readEar(eyeFace ?? face);
+    lastEyeSource = read.source;
+    // 윤곽이 하나도 없으면 EAR 을 모르므로 1.0(눈 뜸 값)으로 표시만 해 둔다.
+    lastEar = read.ear ?? 1.0;
 
-    // 눈 뜸 확률 (classification) — 양쪽 평균 (0=감음 ~ 1=뜸)
-    final pL = face.leftEyeOpenProbability;
-    final pR = face.rightEyeOpenProbability;
-    lastEyeOpenProb = (pL != null && pR != null) ? (pL + pR) / 2.0 : null;
-
-    // 두 신호를 OR 로 결합 — 하나라도 '감음'이면 감은 것으로 본다.
-    //   EAR 은 사람/조명/얼굴 수에 따라 뜸·감음이 겹쳐 애매할 때가 있지만,
-    //   눈 뜸 확률은 0(감음)~1(뜸)로 또렷이 갈린다. 둘을 OR 로 합치면
-    //   EAR 이 애매한 프레임에서도 확률이 잡아줘서 판정이 풀리지 않는다.
-    final earClosed  = contoursOk && lastEar < earThreshold;
-    final probClosed = lastEyeOpenProb != null && lastEyeOpenProb! < eyeOpenThreshold;
-    final eyesClosed = sunglassesMode ? false : (earClosed || probClosed);
-    lastUsedProb = probClosed && !earClosed; // EAR 이 놓친 걸 확률이 잡은 경우
+    // 눈 감김 = EAR 이 임계값 미만 (선글라스 모드에서는 눈을 보지 않는다)
+    final eyesClosed = sunglassesMode
+        ? false
+        : (read.ear != null && read.ear! < earThreshold);
 
     // 고개 기울기 (Z축 회전 = 좌우 기울기, 파이썬 face_tilt_angle 대응)
     lastTiltDeg = face.headEulerAngleZ ?? 0.0;
@@ -217,7 +251,7 @@ class DrowsyDetector {
       return DriverState.normal;
     }
 
-    // 3단계: 졸음 감지 (EAR 또는 눈 뜸 확률로 판단)
+    // 3단계: 졸음 감지 (EAR 로 판단)
     if (eyesClosed) {
       _eyeClosedStart ??= now;
       final closedMs = now.difference(_eyeClosedStart!).inMilliseconds;
@@ -239,5 +273,6 @@ class DrowsyDetector {
     lastEar = 1.0;
     lastTiltDeg = 0.0;
     lastFaceDetected = false;
+    lastEyeSource = EyeSource.none;
   }
 }

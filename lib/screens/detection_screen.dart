@@ -4,21 +4,23 @@ import 'dart:io' show Platform;
 import 'package:audioplayers/audioplayers.dart';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show HapticFeedback;
+import 'package:flutter/services.dart'
+    show HapticFeedback, SystemChrome, SystemUiMode, SystemUiOverlay;
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../services/drowsy_detector.dart';
+import '../services/emergency_message.dart';
+import '../services/driver_face_reader.dart';
 import '../services/impact_service.dart';
 import '../services/movement_watcher.dart';
 import '../services/rest_area_service.dart';
 import '../services/session_summary.dart';
 import '../services/storage.dart';
-import '../utils/face_image_converter.dart';
+import '../widgets/emergency_countdown_banner.dart';
 import 'session_summary_screen.dart';
 
 // 카메라로 운전자 얼굴을 실시간 분석해서
@@ -29,26 +31,6 @@ import 'session_summary_screen.dart';
 // 이 파일은 카메라 → 얼굴 검출 → 상태기 → UI 렌더링 만 담당한다.
 //
 // 파이썬 원본: 07-ai-python/18_state_machine.py
-// 긴급 화면이 뜬 이유 — 화면 문구와 음성이 이것에 따라 달라진다
-enum EmergencyReason { collapsed, accident }
-
-extension EmergencyReasonText on EmergencyReason {
-  // 화면 제목
-  String get title => this == EmergencyReason.accident
-      ? '사고가 발생했을 수 있습니다'
-      : '기사님이 쓰러졌습니다';
-
-  // 제목 아래 한 줄 설명
-  String get detail => this == EmergencyReason.accident
-      ? '충격이 감지되었고, 기사님이 반응하지 않습니다'
-      : '기사님이 3초 넘게 쓰러져 있습니다';
-
-  // 음성 안내 문장
-  String get speech => this == EmergencyReason.accident
-      ? '사고가 발생했을 수 있습니다. 승객 여러분, 화면의 119 신고 버튼을 눌러 주세요.'
-      : '기사님이 쓰러졌습니다. 승객 여러분, 화면의 119 신고 버튼을 눌러 주세요.';
-}
-
 class DetectionScreen extends StatefulWidget {
   const DetectionScreen({super.key});
 
@@ -60,7 +42,7 @@ class _DetectionScreenState extends State<DetectionScreen>
     with WidgetsBindingObserver {
   CameraController? _cameraController;
   CameraDescription? _camera;
-  late final FaceDetector _faceDetector;
+  late final DriverFaceReader _reader;
   final AudioPlayer _audioPlayer = AudioPlayer();
   // 권한 체크 전 build()가 먼저 호출돼도 안전하도록 즉시 초기화
   // (실제 사용자 임계값은 _initialize 안에서 새 인스턴스로 교체)
@@ -118,10 +100,11 @@ class _DetectionScreenState extends State<DetectionScreen>
   //   무관한 충격 뒤에 잡힌 졸음까지 사고로 오해한다.
   static const Duration _impactWindow = Duration(seconds: 5);
   // 신고 화면으로 넘어가기 전에 기사가 취소할 수 있는 시간
-  static const int _emergencyCountdown = 10;
   Timer? _emergencyTimer;
   int _emergencySecondsLeft = 0;
-  bool _emergencyActive = false; // 신고 카운트다운 중인지
+  // 긴급 창 안에서 '119 통화 화면 자동 열림 카운트다운'이 도는 중인지.
+  // (긴급 창은 하나이고, 이것은 그 창의 한 단계일 뿐이다 — 창은 _emergencyReason != null 이면 떠 있다)
+  bool _emergencyCounting = false;
   // 잠을 깨는 행동 — 같은 말만 반복하면 익숙해지므로 돌아가며 말한다.
   // (운전 중에도 할 수 있는 것만. 손을 오래 쓰는 행동은 넣지 않는다)
   static const List<String> _wakeTips = [
@@ -160,22 +143,15 @@ class _DetectionScreenState extends State<DetectionScreen>
     WakelockPlus.enable();
     // 앱이 백그라운드로 갔다 돌아올 때 카메라를 다시 켜기 위해 구독
     WidgetsBinding.instance.addObserver(this);
-    // ML Kit 얼굴 검출기 초기화
-    //   enableContours: 눈 윤곽 16개 점 추출 (EAR 계산용)
-    //   enableClassification: 눈 열림 확률·미소 확률 (보조 지표)
-    _faceDetector = FaceDetector(
-      options: FaceDetectorOptions(
-        enableContours: true,
-        enableClassification: true,
-        performanceMode: FaceDetectorMode.fast,
-        // 작은 얼굴(먼 승객·노이즈)을 ML Kit 단계에서 걸러낸다.
-        //   - ML Kit 은 '가장 두드러진 얼굴 1개'에만 눈 윤곽을 계산한다.
-        //     주변에 작은 얼굴이 끼면 기사 얼굴의 윤곽이 빠져 EAR 이 1.0(눈 뜸)
-        //     으로 잘못 나와 졸음 감지가 안 되는 문제가 있었다.
-        //   - 얼굴 너비가 화면 너비의 15% 이상인 가까운 얼굴(=기사)만 잡으면
-        //     기사 얼굴이 거의 단독으로 잡혀 윤곽이 안정적으로 나온다.
-        minFaceSize: 0.15,
-      ),
+    _hideNavigationBar();
+    // 기사 얼굴 찾기 + 눈 윤곽 추출 (2단계 — services/driver_face_reader.dart)
+    //   1단계: 전체 프레임에서 얼굴 위치만 찾고 가장 큰 얼굴을 기사로 고른다.
+    //          얼굴 너비가 화면 너비의 15% 미만인 얼굴(먼 승객·노이즈)은 걸러 낸다.
+    //   2단계: 기사 얼굴 영역만 잘라 낸 이미지에서 눈 윤곽을 뽑아 EAR 을 계산한다.
+    //   분류(눈 뜸/미소 확률)는 쓰지 않는다 — 졸음 판정은 EAR 로만 한다.
+    _reader = DriverFaceReader(
+      minFaceSize: 0.15,
+      minDriverAreaRatio: _minDriverAreaRatio,
     );
     _initialize();
   }
@@ -264,6 +240,16 @@ class _DetectionScreenState extends State<DetectionScreen>
     await _startCamera();
   }
 
+  // 안드로이드 하단 내비게이션 바(3버튼/제스처 바)를 숨긴다.
+  //   거치한 폰에서 바가 화면을 가리거나 실수로 눌리지 않게 하기 위함.
+  //   상단 상태 표시줄은 남긴다. 화면 아래에서 위로 쓸어 올리면 잠깐 나타난다.
+  void _hideNavigationBar() {
+    SystemChrome.setEnabledSystemUIMode(
+      SystemUiMode.manual,
+      overlays: [SystemUiOverlay.top],
+    );
+  }
+
   // 카메라를 켜고 프레임 스트림을 시작한다.
   // 처음 켤 때와, 백그라운드에서 돌아왔을 때 모두 이 함수를 쓴다.
   bool _cameraStarting = false;
@@ -342,11 +328,12 @@ class _DetectionScreenState extends State<DetectionScreen>
     } else if (state == AppLifecycleState.resumed) {
       if (!_inBackground) return;
       _inBackground = false;
+      _hideNavigationBar(); // 앱을 나갔다 오면 시스템이 바를 되돌려 놓을 수 있다
       // 돌아온 시점부터 다시 판정한다 — 자리를 비운 동안의 타이머는 버린다.
       _detector.reset();
       // 긴급 상황이 아니면 상태를 정상으로 되돌린다.
       //   (졸음 상태 그대로면 경고음이 다시 울리지 않기 때문)
-      if (_emergencyReason == null && !_emergencyActive &&
+      if (_emergencyReason == null &&
           _state != DriverState.normal && mounted) {
         _stats.onState(DriverState.normal);
         setState(() => _state = DriverState.normal);
@@ -356,54 +343,12 @@ class _DetectionScreenState extends State<DetectionScreen>
     }
   }
 
-  // 여러 얼굴 중 '기사' 얼굴을 고른다.
-  //   - 기사 = 카메라(거치 폰)에 가장 가까운 사람 = 화면에서 가장 큰 얼굴
-  //   - 뒤 승객은 멀어서 작게 잡힌다.
-  //   - 가장 큰 얼굴조차 화면 면적의 _minDriverAreaRatio 미만이면
-  //     '기사 없음(null)'으로 본다. → 기사가 쓰러져 사라지고 뒤 승객만
-  //     보이는 경우, 작은 승객은 기사로 인정되지 않아 쓰러짐 감지가 작동.
-  //   - 면적으로 비교하므로 카메라 회전(가로/세로)과 무관하다.
-  Face? _pickDriverFace(List<Face> faces, int imageWidth, int imageHeight) {
-    if (faces.isEmpty) {
-      _driverSizeRatio = 0.0;
-      return null;
-    }
-
-    // 면적이 가장 큰 얼굴 찾기
-    Face biggest = faces.first;
-    double biggestArea =
-        biggest.boundingBox.width * biggest.boundingBox.height;
-    for (final f in faces.skip(1)) {
-      final area = f.boundingBox.width * f.boundingBox.height;
-      if (area > biggestArea) {
-        biggest = f;
-        biggestArea = area;
-      }
-    }
-
-    // 화면 대비 얼굴 면적 비율
-    final imageArea = (imageWidth * imageHeight).toDouble();
-    _driverSizeRatio = imageArea > 0 ? biggestArea / imageArea : 0.0;
-
-    // 기사라고 보기엔 너무 작으면(멀리 있는 승객뿐) 기사 없음 처리
-    if (_driverSizeRatio < _minDriverAreaRatio) return null;
-    return biggest;
-  }
-
   // 카메라가 새 프레임을 줄 때마다 호출 (≈30fps)
   Future<void> _onCameraFrame(CameraImage image) async {
     if (_isProcessing) return; // 이전 프레임이 아직 처리 중이면 스킵
     _isProcessing = true;
 
     try {
-      final input = toInputImage(image, _camera!);
-      if (input == null) return;
-
-      final faces = await _faceDetector.processImage(input);
-      // 뒤 승객이 아니라 '기사' 얼굴만 고른다 (가장 큰 얼굴 + 최소 크기).
-      // 기사로 볼 만한 얼굴이 없으면 null → 기존 '얼굴 사라짐 → 쓰러짐' 작동.
-      final face = _pickDriverFace(faces, image.width, image.height);
-
       // 정차 모드 ──────────────────────────────────────────────────
       // 기사가 '정차 중' 버튼을 눌러 두었으면(정류장·신호 대기) 졸음 판정과
       // 눈 감김 타이머를 멈춘다. 정차 중 잠깐 눈을 감아도 경고가 울리지 않게
@@ -411,8 +356,21 @@ class _DetectionScreenState extends State<DetectionScreen>
       // (버튼을 다시 눌러 '운행 중'으로 바꾸면 그 순간부터 다시 3초를 센다)
       _detector.drowsyPaused = _stopped;
 
+      // 기사 얼굴 찾기 → 그 얼굴만 잘라 눈 윤곽 얻기 (2단계, DriverFaceReader)
+      //   · 뒤 승객이 아니라 '기사'(화면에서 가장 큰 얼굴, 최소 크기 이상)만 고른다.
+      //     기사로 볼 만한 얼굴이 없으면 face 가 null → '얼굴 사라짐 → 쓰러짐' 작동.
+      //   · 눈 윤곽(EAR 계산용)은 기사 얼굴만 잘라 낸 이미지에서 다시 뽑는다.
+      //   · 정차 모드·선글라스 모드에서는 EAR 이 필요 없어 눈 윤곽 추출을 건너뛴다.
+      final reading = await _reader.read(
+        image,
+        _camera!,
+        needEyes: _detector.needsEyes,
+      );
+      _driverSizeRatio = reading.sizeRatio;
+
       // 알고리즘 본체에 위임 → 새 상태 반환
-      final newState = _detector.update(face);
+      final newState =
+          _detector.update(reading.face, eyeFace: reading.eyeFace);
 
       // 상태 전환 처리
       //   - 비정상 상태로 진입 → 알림 시작 (사운드 무한반복)
@@ -488,7 +446,7 @@ class _DetectionScreenState extends State<DetectionScreen>
 
     // 조금 전에 충격이 있었는데 지금 졸음·쓰러짐이면 사고로 보고 신고 절차
     if (_impact?.hadImpactWithin(_impactWindow) ?? false) {
-      _startEmergency();
+      _startEmergency(EmergencyReason.accident);
     }
 
     // 쓰러짐 — 3초 넘게 이어지면 승객에게 알린다.
@@ -497,11 +455,13 @@ class _DetectionScreenState extends State<DetectionScreen>
       _collapseTimer?.cancel();
       _collapseTimer = Timer(_passengerDelay, () {
         if (_state == DriverState.collapsed) {
-          _showEmergency(EmergencyReason.collapsed);
+          _startEmergency(EmergencyReason.collapsed);
         }
       });
     } else {
-      _hideEmergency();
+      // 쓰러짐이 아닌 상태로 바뀌었다. 아직 '3초 대기 중'이던 알림은 취소하지만,
+      // 이미 떠 있는 긴급 화면은 닫지 않는다 (수동으로 끌 때까지 유지).
+      _cancelPendingCollapse();
     }
   }
 
@@ -541,122 +501,155 @@ class _DetectionScreenState extends State<DetectionScreen>
       magnitude: magnitude,
       memo: simulated ? '테스트 버튼' : null,
     ));
-    if (_state != DriverState.normal) _startEmergency();
+    if (_state != DriverState.normal) _startEmergency(EmergencyReason.accident);
   }
 
-  // ── 신고 절차 ─────────────────────────────────────────────────
-  // 카운트다운 동안 기사가 취소하지 않으면 119 통화 화면을 띄운다.
-  // 앱이 스스로 전화를 걸지는 않는다 — 오작동으로 119 에 잘못 신고되면
-  // 소방기본법상 과태료 대상이라서, 마지막 한 번은 사람이 누르게 한다.
-  void _startEmergency() {
-    if (_emergencyActive) return;
-    _emergencyActive = true;
-    // 이미 긴급 화면이 떠 있었다면 그 음성 반복을 멈춘다.
-    // 카운트다운 안내와 승객 안내가 서로 끊는 것을 막는다.
-    _emergencyRepeatTimer?.cancel();
-    _emergencyRepeatTimer = null;
-    _collapseTimer?.cancel(); // 쓰러짐 3초 타이머도 멈춘다 (중복 발동 방지)
-    _collapseTimer = null;
-    _emergencySecondsLeft = _emergencyCountdown;
-    if (mounted) setState(() {});
+  // ── 긴급 창 (쓰러짐·사고 의심을 하나로) ───────────────────────
+  // 긴급 창은 하나다. 창이 떠 있는지는 _emergencyReason != null 로 안다.
+  //   · 구성(제목·상세·카운트다운·안내·119 버튼·위치·끄기 버튼)은 항상 같고,
+  //     상황에 따라 문장만 달라진다 → services/emergency_message.dart
+  //   · 쓰러짐이든 충격이든 흐름이 같다:
+  //       창이 열림(카운트다운 10초, 취소 가능) → 끝나면 119 통화 화면이 열리고
+  //       창은 '신고 안내' 문구로 바뀜(음성 반복) → 끄기 버튼으로만 닫힘
+  //   · 쓰러짐 3초 : reason = collapsed   /   충격 + 졸음·쓰러짐 : reason = accident
+  //   · 창은 얼굴 인식·EAR·판정 상태로는 닫히지 않는다. (다른 승객의 얼굴이 잡혀
+  //     판정이 '정상'이 되어도 유지)
+  //   · 앱이 스스로 119 에 전화를 걸지 않는다 — 오작동 신고는 소방기본법상 과태료
+  //     대상이라서, 통화 화면까지만 열고 마지막 한 번은 사람이 누르게 한다.
+
+  // 긴급 창을 열고 카운트다운을 시작한다.
+  //   reason : 쓰러짐(collapsed) 또는 사고 의심(accident)
+  // 이미 창이 떠 있으면 새로 열지 않는다. 다만 쓰러짐 창(신고 안내 단계)이 떠 있는
+  // 중에 충격이 오면 같은 창이 사고 의심 문구로 바뀌어 카운트다운을 다시 한다.
+  void _startEmergency(EmergencyReason reason) {
+    if (_emergencyCounting) return;
+    if (_emergencyReason == EmergencyReason.accident) return;
+    if (_emergencyReason == EmergencyReason.collapsed &&
+        reason == EmergencyReason.collapsed) {
+      return;
+    }
+    _emergencyCounting = true;
+    _cancelPendingCollapse(); // 쓰러짐 3초 대기도 멈춘다 (중복 발동 방지)
+    _stopEmergencyVoice();    // 카운트다운 안내와 기존 안내가 서로 끊지 않게
+    _emergencySecondsLeft = emergencyCountdownSeconds;
+    if (mounted) setState(() => _emergencyReason = reason);
     _loadEmergencyLocation(); // 카운트다운 중에도 위치를 미리 채워 둔다
-    _speakEmergency();
+    _speakEmergencyScreen();
     _emergencyTimer?.cancel();
     _emergencyTimer = Timer.periodic(const Duration(seconds: 1), (t) {
-      if (!mounted) return;
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
       setState(() => _emergencySecondsLeft--);
       // 5초 남았을 때 한 번 더 알린다
-      if (_emergencySecondsLeft == 5) _speakEmergency();
+      if (_emergencySecondsLeft == 5) _speakEmergencyScreen();
       if (_emergencySecondsLeft <= 0) {
         t.cancel();
-        _finishEmergency();
+        _finishEmergencyCountdown();
       }
     });
   }
 
-  Future<void> _speakEmergency() async {
-    try {
-      await _tts.stop();
-      await _tts.speak('사고가 의심됩니다. 신고가 필요없으면 화면의 취소를 눌러 주세요.');
-    } catch (_) {/* 음성 실패해도 화면 카운트다운은 남는다 */}
-  }
-
-  // 카운트다운이 끝남 — 119 통화 화면을 띄우고 승객 알림 화면을 유지한다
-  void _finishEmergency() {
+  // 카운트다운이 끝남 — 같은 창이 '신고 안내' 문구로 바뀌고 119 통화 화면이 열린다.
+  void _finishEmergencyCountdown() {
     _emergencyTimer?.cancel();
     _emergencyTimer = null;
-    if (mounted) setState(() => _emergencyActive = false);
-    _showEmergency(EmergencyReason.accident); // 같은 긴급 화면을 이유만 바꿔 연다
+    _enterReportPhase(_emergencyReason ?? EmergencyReason.accident);
     _call119();
   }
 
-  // 기사가 취소함 — 사고가 아니었다는 뜻
-  void _cancelEmergency() {
-    _emergencyTimer?.cancel();
-    _emergencyTimer = null;
-    _tts.stop();
-    if (mounted) setState(() => _emergencyActive = false);
-    // 사고는 아니라고 했지만 아직 쓰러진 상태면 쓰러짐 알림은 남겨야 한다
-    if (_state == DriverState.collapsed) {
-      _showEmergency(EmergencyReason.collapsed);
-    }
+  // 창을 '신고 안내' 단계로 둔다 (카운트다운 없음). 승객 안내 음성을 반복한다.
+  void _enterReportPhase(EmergencyReason reason) {
+    if (!mounted) return;
+    setState(() {
+      _emergencyCounting = false;
+      _emergencyReason = reason;
+    });
+    _recordPassengerAlert(reason);
+    _startEmergencyVoice();
   }
 
-  // ── 긴급 화면 ─────────────────────────────────────────────────
-  // 쓰러짐(3초)과 사고 의심이 같은 화면을 쓴다. 이유에 따라 문구만 다르다.
-  // 화면이 둘로 겹쳐 뜨거나 음성이 서로 끊기지 않게 한 곳에서 관리한다.
-  void _showEmergency(EmergencyReason reason) {
-    if (!mounted) return;
-    // 신고 카운트다운이 도는 중이면 쓰러짐 알림을 따로 띄우지 않는다.
-    // 카운트다운이 끝나면 '사고' 이유로 같은 화면이 뜨기 때문에,
-    // 여기서 띄우면 화면과 음성이 두 겹으로 나온다.
-    if (_emergencyActive && reason == EmergencyReason.collapsed) return;
-    // 같은 이유로 이미 떠 있고 음성 반복도 돌고 있으면 그대로 둔다
-    if (_emergencyReason == reason && _emergencyRepeatTimer != null) return;
-    setState(() => _emergencyReason = reason);
-    _stats.onPassengerAlert(accident: reason == EmergencyReason.accident);
-    // 어떤 경고 화면이 떴는지 기록에 남긴다
+  // 어떤 경고 창이 승객에게 안내 단계까지 갔는지 기록과 운행 요약에 남긴다.
+  // (카운트다운 중에 취소해서 끝난 경우는 오경보라서 남기지 않는다)
+  void _recordPassengerAlert(EmergencyReason reason) {
+    final accident = reason == EmergencyReason.accident;
+    _stats.onPassengerAlert(accident: accident);
     Storage.addEvent(DrowsyEvent(
       time: DateTime.now(),
       ear: _detector.lastEar,
-      kind: reason == EmergencyReason.accident
-          ? EventKind.alertAccident
-          : EventKind.alertCollapsed,
+      kind: accident ? EventKind.alertAccident : EventKind.alertCollapsed,
     ));
-    _loadEmergencyLocation(); // 위치는 받는 대로 채워 넣는다
-    _speakEmergencyScreen();
+  }
+
+  // 창의 '끄기' 버튼 — 카운트다운 중에는 '취소', 그 뒤에는 '알림 끄기'.
+  // 긴급 창을 닫는 유일한 길이다.
+  void _onEmergencyDismiss() {
+    if (_emergencyCounting) {
+      // 카운트다운 취소 — 119 통화 화면이 자동으로 열리는 것을 멈춘다.
+      _emergencyTimer?.cancel();
+      _emergencyTimer = null;
+      _tts.stop();
+      // 그래도 기사가 아직 쓰러져 있으면 창을 닫지 않고 '신고 안내' 단계로 남긴다.
+      // 승객이 직접 119 를 누를 수 있게 하기 위함이다. (이때는 카운트다운을 다시
+      // 시작하지 않는다 — 취소한 직후 같은 카운트다운이 또 도는 것을 막는다)
+      if (_state == DriverState.collapsed) {
+        _enterReportPhase(EmergencyReason.collapsed);
+        return;
+      }
+    }
+    _dismissEmergency();
+  }
+  // 119 에 불러줄 현재 위치를 받아 창에 표시한다
+  Future<void> _loadEmergencyLocation() async {
+    try {
+      final line = await _restAreas.buildLocationLine();
+      if (!mounted || _emergencyReason == null) return;
+      setState(() => _passengerLocation = line);
+    } catch (_) {/* 위치 없이도 신고 버튼은 쓸 수 있다 */}
+  }
+
+  // 지금 창의 문구 (화면과 음성이 같은 것을 쓴다)
+  EmergencyMessage? _currentEmergencyMessage() {
+    final reason = _emergencyReason;
+    if (reason == null) return null;
+    return emergencyMessage(
+      reason,
+      counting: _emergencyCounting,
+      secondsLeft: _emergencySecondsLeft,
+    );
+  }
+
+  // 긴급 창 음성 — 기사를 깨우는 안내보다 우선이라 말하던 것을 끊고 말한다
+  Future<void> _speakEmergencyScreen() async {
+    final message = _currentEmergencyMessage();
+    if (message == null) return;
+    try {
+      await _tts.stop();
+      await _tts.speak(message.speech);
+    } catch (_) {/* 음성 실패해도 화면 알림은 남는다 */}
+  }
+
+  // 승객 안내 음성을 바로 한 번 말하고, 일정 간격으로 계속 반복한다
+  void _startEmergencyVoice() {
     _emergencyRepeatTimer?.cancel();
-    _emergencyRepeatTimer = Timer.periodic(_passengerRepeatGap, (_) {
-      // 기사가 깨어났으면 멈춘다. 사고로 뜬 화면은 기사가 직접 끌 때까지 남긴다.
-      if (!mounted ||
-          (_emergencyReason == EmergencyReason.collapsed &&
-              _state != DriverState.collapsed)) {
-        _hideEmergency();
+    _speakEmergencyScreen();
+    _emergencyRepeatTimer = Timer.periodic(_passengerRepeatGap, (t) {
+      // 화면이 사라졌을 때만 멈춘다. 얼굴 인식·EAR·판정 상태가 어떻게 바뀌든
+      // (예: 다른 승객의 얼굴이 카메라에 잡혀 '정상'이 되어도) 창과 안내 음성은
+      // 사용자가 끄기 버튼을 눌러 끌 때까지 계속된다.
+      if (!mounted) {
+        t.cancel();
         return;
       }
       _speakEmergencyScreen();
     });
   }
 
-  // 119 에 불러줄 현재 위치를 받아 화면에 표시한다
-  Future<void> _loadEmergencyLocation() async {
-    try {
-      final line = await _restAreas.buildLocationLine();
-      if (!mounted || (_emergencyReason == null && !_emergencyActive)) return;
-      setState(() => _passengerLocation = line);
-    } catch (_) {/* 위치 없이도 신고 버튼은 쓸 수 있다 */}
+  void _stopEmergencyVoice() {
+    _emergencyRepeatTimer?.cancel();
+    _emergencyRepeatTimer = null;
   }
-
-  // 긴급 화면 음성 — 기사를 깨우는 안내보다 우선이라 말하던 것을 끊고 말한다
-  Future<void> _speakEmergencyScreen() async {
-    final reason = _emergencyReason;
-    if (reason == null) return;
-    try {
-      await _tts.stop();
-      await _tts.speak(reason.speech);
-    } catch (_) {/* 음성 실패해도 화면 알림은 남는다 */}
-  }
-
   // 길 안내 바 띄우기 (3분 뒤 자동으로 사라짐)
   void _showRouteBarNow() {
     if (!mounted) return;
@@ -694,12 +687,24 @@ class _DetectionScreenState extends State<DetectionScreen>
     } catch (_) {/* 전화 못 거는 기기면 화면 안내만 남는다 */}
   }
 
-  // 기사가 깨어나거나 '괜찮습니다'를 누르면 긴급 화면을 끈다
-  void _hideEmergency() {
+  // 쓰러짐 '3초 대기'만 취소한다. 이미 떠 있는 긴급 화면은 건드리지 않는다.
+  //   기사가 3초 안에 회복하면 알림 자체를 띄우지 않기 위한 것이다.
+  void _cancelPendingCollapse() {
     _collapseTimer?.cancel();
     _collapseTimer = null;
-    _emergencyRepeatTimer?.cancel();
-    _emergencyRepeatTimer = null;
+  }
+
+  // 긴급 창을 닫고 관련 상태를 모두 되돌린다.
+  //   _onEmergencyDismiss(끄기 버튼)에서만 호출한다. 긴급 창은 얼굴 인식·EAR·
+  //   판정 상태로는 절대 자동으로 닫히지 않는다. (기사가 쓰러진 사이 다른 승객이
+  //   카메라에 얼굴을 비추면 판정이 '정상'으로 돌아오는데, 그때 신고 창이
+  //   사라지면 안 되기 때문이다)
+  void _dismissEmergency() {
+    _cancelPendingCollapse();
+    _stopEmergencyVoice();
+    _emergencyTimer?.cancel();
+    _emergencyTimer = null;
+    _emergencyCounting = false;
     if (_emergencyReason != null) {
       _tts.stop();
       if (mounted) {
@@ -710,10 +715,11 @@ class _DetectionScreenState extends State<DetectionScreen>
       }
     }
   }
-
   // 위험 상태에서 정상으로 복귀할 때 호출 — 사운드 정지
   Future<void> _stopAlert() async {
-    _hideEmergency(); // 기사가 깨어났으므로 긴급 화면도 끈다
+    // 판정이 정상으로 돌아왔다. 3초 대기 중이던 쓰러짐 알림은 취소하지만,
+    // 이미 떠 있는 긴급 화면은 그대로 둔다 (다른 사람 얼굴이 잡혔을 수도 있다).
+    _cancelPendingCollapse();
     // 졸음 경보가 풀렸다 → 쉼터 길 안내 바를 띄운다.
     // (졸음 중에는 화면을 볼 수 없으므로 풀린 다음에 안내한다)
     if (_restAreas.lastNearest != null) _showRouteBarNow();
@@ -753,7 +759,7 @@ class _DetectionScreenState extends State<DetectionScreen>
   void dispose() {
     _cameraController?.stopImageStream();
     _cameraController?.dispose();
-    _faceDetector.close();
+    _reader.close();
     _audioPlayer.dispose();
     _tts.stop();
     _collapseTimer?.cancel();
@@ -763,6 +769,8 @@ class _DetectionScreenState extends State<DetectionScreen>
     _impact?.stop();
     _movement?.stop();
     WidgetsBinding.instance.removeObserver(this);
+    // 감지 화면을 벗어나면 시스템 바를 원래대로 (요약·홈 화면에서는 내비게이션 바가 보여야 한다)
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     // 감지 화면을 벗어나면 화면 꺼짐 방지 해제 (배터리 절약)
     WakelockPlus.disable();
     super.dispose();
@@ -853,16 +861,20 @@ class _DetectionScreenState extends State<DetectionScreen>
     );
   }
 
-  // 긴급 상황 화면 — 세 경우가 같은 화면을 쓴다.
-  //   1) 신고 카운트다운 중  : 남은 초 + 취소 버튼
-  //   2) 사고 의심(취소 안 함): 119 버튼 + 위치
-  //   3) 쓰러짐 3초 경과      : 119 버튼 + 위치
-  // 제목과 아래쪽 버튼만 달라지고 나머지는 같다.
+  // 긴급 창 — 쓰러짐과 사고 의심(카운트다운 포함)이 같은 창을 쓴다.
+  // 구성은 항상 같고, 상황에 따라 문장만 달라진다 (services/emergency_message.dart).
+  //
+  //   아이콘
+  //   제목        (상황)
+  //   상세        (왜 떴는지)
+  //   [카운트다운] (사고 의심 카운트다운 중일 때만)
+  //   안내        (승객이 할 일)
+  //   119 신고하기 버튼
+  //   현재 위치
+  //   끄기 버튼    (카운트다운 중에는 '취소', 그 뒤에는 '알림 끄기')
   Widget _buildEmergencyOverlay() {
-    // 카운트다운 중에는 아직 이유가 정해지기 전이므로 '사고'로 보여준다
-    final reason = _emergencyActive
-        ? EmergencyReason.accident
-        : (_emergencyReason ?? EmergencyReason.collapsed);
+    final message = _currentEmergencyMessage() ??
+        emergencyMessage(EmergencyReason.collapsed);
 
     return Container(
       color: Colors.red.shade900,
@@ -875,7 +887,7 @@ class _DetectionScreenState extends State<DetectionScreen>
               const Icon(Icons.emergency, color: Colors.white, size: 56),
               const SizedBox(height: 14),
               Text(
-                reason.title,
+                message.title,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
                   color: Colors.white,
@@ -886,80 +898,51 @@ class _DetectionScreenState extends State<DetectionScreen>
               ),
               const SizedBox(height: 8),
               Text(
-                reason.detail,
+                message.detail,
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: Colors.white70, fontSize: 16),
               ),
-              const SizedBox(height: 18),
 
-              // ── 카운트다운 중 : 남은 초 + 취소 ──────────────────────
-              if (_emergencyActive) ...[
-                Text(
-                  '$_emergencySecondsLeft',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 88,
-                    fontWeight: FontWeight.bold,
-                    height: 1.0,
-                  ),
-                ),
-                const Text(
-                  '초 뒤 119 신고 안내로 넘어갑니다',
-                  style: TextStyle(color: Colors.white, fontSize: 18),
-                ),
-                const SizedBox(height: 22),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    onPressed: _cancelEmergency,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: Colors.white,
-                      foregroundColor: Colors.red.shade900,
-                      padding: const EdgeInsets.symmetric(vertical: 22),
-                    ),
-                    child: const Text(
-                      '취소 (괜찮습니다)',
-                      style:
-                          TextStyle(fontSize: 26, fontWeight: FontWeight.bold),
-                    ),
-                  ),
-                ),
-              ]
+              // 카운트다운 — 있을 때만 이 자리에 한 줄 더 들어간다 (창 구성은 그대로)
+              if (message.countdown != null) ...[
+                const SizedBox(height: 16),
+                // 높이가 고정된 한 줄 박스 — 남은 초가 10초에서 9초로 바뀌어도 크기가 변하지 않는다
+                EmergencyCountdownBanner(text: message.countdown!),
 
-              // ── 신고 단계 : 119 버튼 ───────────────────────────────
-              else ...[
-                const Text(
-                  '승객 여러분, 아래 버튼을 눌러 119에 신고해 주세요',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 21,
-                    fontWeight: FontWeight.w600,
-                    height: 1.35,
-                  ),
-                ),
-                const SizedBox(height: 18),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: _call119,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: Colors.white,
-                      foregroundColor: Colors.red.shade900,
-                      padding: const EdgeInsets.symmetric(vertical: 20),
-                    ),
-                    icon: const Icon(Icons.call, size: 30),
-                    label: const Text(
-                      '119 신고하기',
-                      style:
-                          TextStyle(fontSize: 27, fontWeight: FontWeight.bold),
-                    ),
-                  ),
-                ),
               ],
 
+              const SizedBox(height: 18),
+              Text(
+                message.instruction,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 21,
+                  fontWeight: FontWeight.w600,
+                  height: 1.35,
+                ),
+              ),
+              const SizedBox(height: 18),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  onPressed: _call119,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    foregroundColor: Colors.red.shade900,
+                    padding: const EdgeInsets.symmetric(vertical: 20),
+                  ),
+                  icon: const Icon(Icons.call, size: 30),
+                  label: Text(
+                    message.callLabel,
+                    style: const TextStyle(
+                        fontSize: 27, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ),
+
               const SizedBox(height: 14),
-              // 신고할 때 그대로 읽으면 되는 현재 위치 (두 경우 모두 표시)
+              // 신고할 때 그대로 읽으면 되는 현재 위치
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(14),
@@ -988,23 +971,20 @@ class _DetectionScreenState extends State<DetectionScreen>
                 ),
               ),
 
-              // 신고 단계에서만 알림 끄기 버튼을 둔다
-              // (카운트다운 중에는 위의 '취소'가 같은 역할을 한다)
-              if (!_emergencyActive) ...[
-                const SizedBox(height: 16),
-                OutlinedButton.icon(
-                  onPressed: _hideEmergency,
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: Colors.white,
-                    side: const BorderSide(color: Colors.white70),
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 22, vertical: 14),
-                  ),
-                  icon: const Icon(Icons.close),
-                  label: const Text('괜찮습니다 (알림 끄기)',
-                      style: TextStyle(fontSize: 17)),
+              // 끄기 버튼 — 이 창을 닫는 유일한 길
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                onPressed: _onEmergencyDismiss,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: Colors.white,
+                  side: const BorderSide(color: Colors.white70),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
                 ),
-              ],
+                icon: const Icon(Icons.close),
+                label: Text(message.dismissLabel,
+                    style: const TextStyle(fontSize: 17)),
+              ),
               const SizedBox(height: 8),
             ],
           ),
@@ -1012,7 +992,6 @@ class _DetectionScreenState extends State<DetectionScreen>
       ),
     );
   }
-
   // 감지를 끝내고 '운행 요약' 화면으로 넘어간다.
   //   뒤로 가기를 누르면 바로 홈으로 나가지 않고, 이번 운행 요약을 먼저 보여 준다.
   //   요약 화면에서 뒤로 가면 홈으로 돌아간다. (pushReplacement 로 이 화면은 정리된다)
@@ -1105,8 +1084,8 @@ class _DetectionScreenState extends State<DetectionScreen>
                     child: Text(
                       '얼굴 ${_detector.lastFaceDetected ? "✓" : "✗"}   '
                       'EAR ${_detector.lastEar.toStringAsFixed(2)}   '
-                      '눈뜸 ${_detector.lastEyeOpenProb == null ? "-" : _detector.lastEyeOpenProb!.toStringAsFixed(2)}'
-                      '${_detector.lastUsedProb ? "*" : ""}   '
+                      // 정차·선글라스 모드에서는 눈 윤곽을 뽑지 않으므로 '-' 로 보여 준다
+                      '윤곽 ${!_detector.needsEyes ? "-" : _detector.lastEyeSource.mark}   '
                       '기울기 ${_detector.lastTiltDeg.toStringAsFixed(1)}°   '
                       '크기 ${(_driverSizeRatio * 100).toStringAsFixed(1)}%',
                       style: const TextStyle(
@@ -1157,7 +1136,7 @@ class _DetectionScreenState extends State<DetectionScreen>
                           // 짧게 누르기: 충격만 발생 (5초 안에 졸음·쓰러짐이면 사고 판정)
                           // 길게 누르기: 신고 카운트다운 화면을 바로 확인
                           GestureDetector(
-                            onLongPress: _startEmergency,
+                            onLongPress: () => _startEmergency(EmergencyReason.accident),
                             child: FilledButton.icon(
                               onPressed: () => _impact?.simulate(),
                               style: FilledButton.styleFrom(
@@ -1181,13 +1160,18 @@ class _DetectionScreenState extends State<DetectionScreen>
           // ── 긴급 화면 (하나로 통합) ─────────────────────────────
           //   쓰러짐 3초 / 사고 의심 / 신고 카운트다운을 한 화면에서 처리한다.
           //   화면이 겹쳐 뜨지 않도록 여기 한 곳에서만 그린다.
-          if (_emergencyReason != null || _emergencyActive)
+          if (_emergencyReason != null)
             Positioned.fill(child: _buildEmergencyOverlay()),
 
           // ── 졸음 경보 해제 후 길 안내 바 ────────────────────────
           //   경보가 풀린 뒤에만, 작게, 화면 아래쪽에 띄운다.
           //   누르면 지도 앱이 열려 실제 길 안내가 시작된다.
-          if (_showRouteBar && _restAreas.lastNearest != null)
+          //   긴급 화면(쓰러짐·사고 의심·신고 카운트다운)이 떠 있는 동안은 숨긴다.
+          //   긴급 화면 위에 겹쳐 보이면 신고 버튼 등을 가리기 때문이다.
+          //   (표시 시간 타이머는 계속 돌아서, 긴급 화면이 먼저 닫히면 남은 시간 동안 다시 보인다)
+          if (_showRouteBar &&
+              _restAreas.lastNearest != null &&
+              _emergencyReason == null)
             Positioned(
               left: 16,
               right: 16,
@@ -1242,6 +1226,10 @@ class _DetectionScreenState extends State<DetectionScreen>
             ),
 
           // ── 하단 큰 상태 라벨 ──────────────────────────────────
+          //   긴급 창이 떠 있는 동안은 그리지 않는다. 이 라벨은 Stack 에서 긴급 창보다
+          //   나중에 그려져 창 위에 겹쳐 보이고, 창 아래쪽(끄기 버튼 등)을 가리기 때문이다.
+          //   (이 순서와 무관하게 안 보이도록 조건으로 뺀다)
+          if (_emergencyReason == null)
           Positioned(
             left: 16,
             right: 16,

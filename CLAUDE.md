@@ -4,7 +4,7 @@
 접수 마감 2026-05-25 (README 기준). 대화 언어는 한국어.
 
 ## 기술 스택 (README와 다름 — 실제 구현 기준)
-- **AI는 Teachable Machine이 아니다.** Google ML Kit 얼굴 인식(`google_mlkit_face_detection`)으로 눈 윤곽 → EAR(눈 종횡비) 계산 + 눈 뜸 확률 병행. Python 연동 없음, Flutter 단독.
+- **AI는 Teachable Machine이 아니다.** Google ML Kit 얼굴 인식(`google_mlkit_face_detection`)으로 눈 윤곽 → EAR(눈 종횡비) 직접 계산. **졸음 판정은 EAR 만 쓴다** (ML Kit 의 '눈 뜸 확률' 등 분류 값은 의도적으로 배제 — 출품작의 판정 기준을 EAR 로 통일, 2026-10-18 사용자 결정). Python 연동 없음, Flutter 단독.
 - 카메라 `camera`, 경고음 `audioplayers`, 음성 `flutter_tts`, 저장 `shared_preferences`,
   GPS `geolocator`, 가속도 `sensors_plus`, 화면유지 `wakelock_plus`, 전화/지도 `url_launcher`.
 - SDK: Dart ^3.10.1 (Flutter 3.38 이상). Android: Java 17, Gradle 8.14, AGP 8.11.1, Kotlin 2.2.20.
@@ -12,15 +12,17 @@
 ## 구조 (lib/)
 - `main.dart` — SleeplessApp → HomeScreen
 - `screens/home_screen` 메뉴 / `detection_screen`(1127줄, 핵심) / `history_screen` / `settings_screen` / `calibration_screen`(EAR 자동 보정)
+- `services/driver_face_reader` — **2단계 검출**: ①전체 프레임에서 얼굴 위치만(윤곽·분류 끔) → 면적 최대 얼굴=기사(4% 미만이면 없음) ②기사 얼굴만 잘라(여유 30%) 다시 검출하며 윤곽 켬 → 그 `eyeFace`의 윤곽으로 EAR 계산. ML Kit 은 윤곽을 "가장 두드러진 하나"에만 주고 기준을 못 정하므로 한 번에 처리하면 기사가 윤곽을 못 받을 수 있어서 도입. 정차/선글라스 모드(`needsEyes=false`)에서는 2단계 생략. 보정 화면도 같은 파이프라인 사용
 - `services/drowsy_detector` — 상태머신 NORMAL / DROWSY / COLLAPSED
-  - 졸음: 눈 감김 3초. 눈 감김 = (EAR < 임계값) OR (눈 뜸 확률 < 0.4)
+  - 졸음: 눈 감김 3초. 눈 감김 = (EAR < 임계값). 예전의 "OR 눈 뜸 확률 < 0.4" 는 슬라이더와 무관하게 경고가 울리는 원인이라 제거했다. 두 눈 윤곽을 다 얻으면 평균, 한쪽만 얻으면 그 눈의 EAR 로 판정(`EyeSource`; 디버그 정보창 "윤곽 ✓(한쪽)"), 둘 다 못 얻은 프레임만 눈 감김으로 보지 않는다("윤곽 ✗"). 얼굴이 없으면 윤곽 표시도 꺼진다.
   - 쓰러짐: 얼굴 2초 사라짐 / 고개 기울기 30° 초과 / 프레임 간 얼굴이 아래로 0.25 이상 하락
 - `services/movement_watcher` — 정차 모드 중에만 GPS 감시. 15km/h 이상 연속 3회(정확도 50m 초과 값 무시, speedAccuracy 차감) → 정차 모드 자동 해제
 - `services/session_summary` — 감지 한 번 동안의 졸음/쓰러짐 시간·충격·승객 알림·정차 시간 집계(순수 로직, 테스트 있음). 감지 화면 뒤로 가기 → `screens/session_summary_screen` 요약 표시(저장 안 함)
+- `services/emergency_message` — **긴급 창 문구 한 곳**. 쓰러짐(3초)과 사고 의심(충격+졸음/쓰러짐)이 같은 창·같은 흐름(열림+카운트다운 10초 → 끝나면 119 통화 화면+신고 안내 문구, 취소 가능)을 쓰고 문장만 달라진다(제목·상세·카운트다운·안내·119 버튼·끄기 버튼 글자·음성). 창은 `_emergencyReason != null` 이면 떠 있고 카운트다운은 그 창의 한 단계(`_emergencyCounting`). 시작은 `_startEmergency(reason)`. 닫는 길은 끄기 버튼(`_onEmergencyDismiss`)뿐 — 얼굴 인식/EAR/판정 상태로 자동 해제 금지. 카운트다운 취소 시 기사가 아직 쓰러져 있으면 카운트다운 없이 신고 안내 단계로 남긴다(같은 카운트다운 재시작 방지). 카운트다운 박스는 `widgets/emergency_countdown_banner` (높이 고정, 한 줄)
 - `services/impact_service` — userAccelerometer 크기 15 m/s²(≈1.5G) 이상 = 충격, 3초 쿨다운
 - `services/rest_area_service` — `assets/data/rest_areas.csv`(졸음쉼터 253곳) 최근접 검색, 119용 위치 문장 생성
 - `services/storage` — 설정/기록(최근 100건)
-- `utils/face_image_converter` — CameraImage → ML Kit InputImage (Android NV21 / iOS BGRA)
+- `utils/face_image_converter` — CameraImage → ML Kit InputImage (Android NV21 / iOS BGRA) + **얼굴 영역 자르기**(`uprightRectToRaw`: 똑바로 세운 좌표 → 원본 버퍼 좌표, `cropNv21`/`cropBgra`). ML Kit 회전값은 "원본을 시계 방향으로 이만큼 돌리면 똑바로 선다"는 뜻
 
 ## 구현 완료 기능
 졸음·쓰러짐 감지, 기사 얼굴만 선택(가장 큰 얼굴, 화면 면적 4% 미만이면 무시),
@@ -32,15 +34,21 @@
 실험: 민감도 자동 보정.
 
 ## 현재 상황 (2026-10-11 기준)
-- **빌드·설치·실행은 확인됨**: Galaxy A17(SM-A175N, Android 16, adb 시리얼 `RFKYA00XNEH`)에 디버그 APK 설치·실행, 시작 직후 크래시/에러 로그 없음.
+- **빌드·설치·실행은 확인됨**: Galaxy A17(SM-A175N, `RFKYA00XNEH`)과 Galaxy S22 Ultra(SM-S908N, `R3CT80CRTGM`)에 디버그 APK 설치·실행 (연결된 기기는 db devices 로 확인), 시작 직후 크래시/에러 로그 없음.
   단, **감지 화면 안의 동작은 사람이 직접 써 보며 확인하지 못했다** (카메라·판정·경보·정차 버튼·GPS 해제·백그라운드 복귀·요약 화면 모두 미검증).
 - 자동 검증: `flutter analyze` 이슈 0건, `flutter test` 23개 통과 (판정 로직·집계·쉼터 검색·요약 화면).
-- git: 로컬 저장소만 사용(remote 없음, origin 접근 권한 없음 → push 하지 않음). 이 PC에 git `user.name`/`user.email` 미설정이라
-  커밋 때마다 `-c user.name="Coding" -c user.email="mangchya069@gmail.com"` 으로 지정했다. 작업 트리는 커밋 완료 상태.
-- 개발 환경(PC, Windows 11): Flutter 3.47.7 → `C:\src\flutter` (PATH 등록, 새 터미널부터 적용), Android SDK `%LOCALAPPDATA%\Android\Sdk`
+- **저장소/경로 (2026-10-18 변경)**: 이 앱은 이제 모노레포 `Woochang4862/seyoung-ai-code-fair`(origin) 안의
+  `06-codefair-project/` 폴더에 있다. git 루트는 한 단계 위(`C:\Users\Coding\Desktop\06-codefair-project`)이고,
+  Flutter 명령(`flutter run/test/analyze`)은 **이 폴더(`06-codefair-project/06-codefair-project`)에서** 실행한다.
+  - 브랜치: `experimental-feature`(정우창 님 원본, 옛 버전)에서 새로 딴 **`sleepless-app`** 에 작업을 옮겼다(미커밋 상태).
+    예전 평평한 구조의 작업 이력은 로컬/원격 `main`(`eef72f6`)에 그대로 남아 있다(공통 조상 없는 별개 이력).
+  - 원본 대비 바뀐 점: GPS 정차 UI(`speed_service.dart`)를 삭제하고 정차 버튼+`movement_watcher` 로 교체, 졸음쉼터·충격·운행 요약·테스트·문서 추가.
+  - 모노레포 `.gitignore` 가 `CLAUDE.md` 를 무시한다 → 이 파일은 디스크에만 있고 `sleepless-app` 에서는 추적되지 않는다.
+  - git `user.name`/`user.email` 미설정 → 커밋 때 `-c user.name="Coding" -c user.email="mangchya069@gmail.com"` 로 지정. **push 는 사용자가 요청할 때만** (원격은 팀 공용 저장소).
+  - 루트에 남은 `android/ ios/ build/ .dart_tool/` 는 예전 평평한 구조의 빌드 찌꺼기(git 무시). 지워도 되지만 아직 두었다.- 개발 환경(PC, Windows 11): Flutter 3.47.7 → `C:\src\flutter` (PATH 등록, 새 터미널부터 적용), Android SDK `%LOCALAPPDATA%\Android\Sdk`
   (cmdline-tools, platform-tools, NDK 28.2.13676358 설치됨), **JDK 17**(Temurin) 설치 후 `flutter config --jdk-dir` 로 지정.
   시스템/Android Studio 기본 JDK 는 25 라서 Gradle 8.14 와 호환되지 않으니 바꾸지 말 것.
-- 실행: `flutter run`(핫리로드) 또는 `flutter build apk --debug` → `adb -s RFKYA00XNEH install -r build\app\outputs\flutter-apk\app-debug.apk`.
+- 실행: `flutter run`(핫리로드) 또는 `flutter build apk --debug` → `adb -s <시리얼> install -r build\app\outputs\flutter-apk\app-debug.apk`.
   adb 가 기기를 `unauthorized` 로 보이면 폰에서 USB 디버깅 허용 팝업을 눌러야 한다.
 
 ## 완료된 작업

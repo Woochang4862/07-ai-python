@@ -142,7 +142,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             secondary: const Icon(Icons.analytics_outlined),
             title: const Text('디버그 정보창'),
             subtitle: const Text(
-              '감지 화면 위쪽에 얼굴·EAR·눈뜸·기울기·크기 값을 표시합니다',
+              '감지 화면 위쪽에 얼굴·EAR·윤곽·기울기·크기 값을 표시합니다',
             ),
             value: _debugInfo,
             onChanged: (v) async {

@@ -2,13 +2,12 @@ import 'dart:io' show Platform;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
-import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../services/drowsy_detector.dart';
+import '../services/driver_face_reader.dart';
 import '../services/storage.dart';
-import '../utils/face_image_converter.dart';
 
 // 민감도 자동 보정 화면 (experimental-feature)
 // ─────────────────────────────────────────────────────────
@@ -46,7 +45,7 @@ enum _Phase {
 class _CalibrationScreenState extends State<CalibrationScreen> {
   CameraController? _cameraController;
   CameraDescription? _camera;
-  late final FaceDetector _faceDetector;
+  late final DriverFaceReader _reader;
   // EAR 계산식을 그대로 쓰기 위해 detector 의 computeEar 를 빌려 쓴다.
   final DrowsyDetector _detector = DrowsyDetector();
 
@@ -71,12 +70,9 @@ class _CalibrationScreenState extends State<CalibrationScreen> {
     super.initState();
     // 측정 중 화면이 어두워지거나 꺼지지 않게 한다.
     WakelockPlus.enable();
-    _faceDetector = FaceDetector(
-      options: FaceDetectorOptions(
-        enableContours: true,
-        performanceMode: FaceDetectorMode.fast,
-      ),
-    );
+    // 감지 화면과 같은 방식(기사 얼굴 찾기 → 잘라서 눈 윤곽 추출)으로 EAR 을 잰다.
+    // 보정에서 잰 값이 실제 감지 때 계산되는 EAR 과 같은 방법이어야 임계값이 맞는다.
+    _reader = DriverFaceReader();
     _initCamera();
   }
 
@@ -130,11 +126,8 @@ class _CalibrationScreenState extends State<CalibrationScreen> {
     }
     _isProcessing = true;
     try {
-      final input = toInputImage(image, _camera!);
-      if (input == null) return;
-      final faces = await _faceDetector.processImage(input);
-      final face = faces.isEmpty ? null : faces.first;
-      final ear = _detector.computeEar(face);
+      final reading = await _reader.read(image, _camera!);
+      final ear = _detector.computeEar(reading.eyeFace);
 
       if (ear == null) {
         // 얼굴/눈을 못 찾은 프레임 → 실시간 표시만 비우고 버퍼는 유지
@@ -224,7 +217,7 @@ class _CalibrationScreenState extends State<CalibrationScreen> {
   void dispose() {
     _cameraController?.stopImageStream();
     _cameraController?.dispose();
-    _faceDetector.close();
+    _reader.close();
     WakelockPlus.disable(); // 보정 화면을 벗어나면 화면 꺼짐 방지 해제
     super.dispose();
   }
